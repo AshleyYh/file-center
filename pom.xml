@@ -1,0 +1,26 @@
+<project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+    <parent>
+        <groupId>org.springframework.boot</groupId>
+        <artifactId>spring-boot-starter-parent</artifactId>
+        <version>2.3.12.RELEASE</version>
+        <relativePath/>
+    </parent>
+    <groupId>com.filecenter</groupId>
+    <artifactId>file-center</artifactId>
+    <version>1.0.0</version>
+    <packaging>pom</packaging>
+    <properties>
+        <java.version>1.8</java.version>
+        <commons-lang3.version>3.12.0</commons-lang3.version>
+        <spring-framework.version>5.3.24</spring-framework.version>
+    </properties>
+    <modules>
+        <module>file-center-core</module>
+        <module>file-center-persistence</module>
+        <module>file-center-storage-fastdfs</module>
+        <module>file-center-spring-boot-starter</module>
+        <module>file-center-admin</module>
+    </modules>
+</project>

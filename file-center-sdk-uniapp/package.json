@@ -1,0 +1,9 @@
+{
+  "name": "@file-center/sdk-uniapp",
+  "version": "1.0.0",
+  "type": "module",
+  "main": "./src/index.js",
+  "files": ["src"],
+  "sideEffects": false,
+  "scripts": { "test": "node --test test/*.test.mjs" }
+}
