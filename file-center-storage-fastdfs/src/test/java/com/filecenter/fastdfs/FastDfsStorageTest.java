@@ -79,6 +79,8 @@ public class FastDfsStorageTest {
 
     @Test
     public void usesAppenderForResumableUploadsAndRegularFileForArchives() {
+        assertFalse(storage.supportsParallelUpload());
+        assertFalse(storage.supportsBatchedAppend());
         byte[] result = FdfsParamMapper.toByte(new StorePath(GROUP, PATH), UTF_8);
         reply(result);
         reply(result);
@@ -89,7 +91,7 @@ public class FastDfsStorageTest {
     }
 
     @Test
-    public void retriesAtSameOffsetAfterStorageWrotePartButReplyWasLost() {
+    public void acceptsPartAlreadyCommittedAfterAReplyWasLost() {
         replySize(OFFSET);
         responses.add(new ByteArrayInputStream(new byte[0]));
         assertThrows(FdfsIOException.class, this::writePart);
@@ -97,12 +99,44 @@ public class FastDfsStorageTest {
         assertEquals(1, pool.getDestroyedCount());
 
         replySize(OFFSET + PART.length);
-        reply(new byte[0]);
-        replySize(OFFSET + PART.length);
         writePart();
+        request(STORAGE_PROTO_CMD_QUERY_FILE_INFO);
+        assertTrue(requests.isEmpty());
+        assertEquals(1, pool.getNumIdle());
+    }
+
+    @Test
+    public void refreshesConnectionWhenPostWriteSizeQueryFails() {
+        replySize(OFFSET);
+        reply(new byte[0]);
+        responses.add(new ByteArrayInputStream(new byte[0]));
+        replySize(OFFSET + PART.length);
+
+        writePart();
+
         assertWriteAtOffset();
         request(STORAGE_PROTO_CMD_QUERY_FILE_INFO);
+        request(STORAGE_PROTO_CMD_QUERY_FILE_INFO);
+        assertEquals(1, pool.getDestroyedCount());
         assertEquals(1, pool.getNumIdle());
+        assertEquals(0, pool.getNumActive());
+    }
+
+    @Test
+    public void boundsSizeQueryRetriesBeforeReturningTheConnectionFailure() {
+        replySize(OFFSET);
+        reply(new byte[0]);
+        responses.add(new ByteArrayInputStream(new byte[0]));
+        responses.add(new ByteArrayInputStream(new byte[0]));
+
+        assertThrows(FdfsIOException.class, this::writePart);
+
+        assertWriteAtOffset();
+        request(STORAGE_PROTO_CMD_QUERY_FILE_INFO);
+        request(STORAGE_PROTO_CMD_QUERY_FILE_INFO);
+        assertEquals(2, pool.getDestroyedCount());
+        assertEquals(0, pool.getNumIdle());
+        assertEquals(0, pool.getNumActive());
     }
 
     @Test

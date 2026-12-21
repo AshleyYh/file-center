@@ -151,6 +151,59 @@ public class FileCenterParallelUploadTest implements FileIdentityProvider, FileP
         return output.toByteArray();
     }
 
+    @Test public void sequentialOnlyStorageAppendsOneFileAndRejectsStagedParts() throws Exception {
+        storage.parallelUpload = false;
+        storage.batchedAppend = false;
+        Map<String, Object> initial = center.uploads.init(request());
+        assertEquals("SEQUENTIAL", initial.get("uploadMode"));
+        String uploadId = (String) initial.get("uploadId");
+
+        denied(409, () -> center.uploads.stagedPart(uploadId, 1, part(1), null));
+        denied(400, () -> center.uploads.parts(uploadId, 1, Arrays.asList(part(1), part(2))));
+
+        Map<String, Object> first = center.uploads.part(uploadId, 1, part(1), null);
+        assertEquals("SEQUENTIAL", first.get("uploadMode"));
+        assertEquals(4L, first.get("confirmedOffset"));
+        Map<String, Object> second = center.uploads.part(uploadId, 2, part(2), null);
+        assertEquals("SEQUENTIAL", second.get("uploadMode"));
+        assertEquals(8L, second.get("confirmedOffset"));
+        Map<String, Object> last = center.uploads.part(uploadId, 3, part(3), null);
+        assertEquals("SEQUENTIAL", last.get("uploadMode"));
+        assertEquals(10L, last.get("confirmedOffset"));
+
+        assertEquals("VERIFYING", center.uploads.complete(uploadId).get("status"));
+        worker.run(true);
+
+        Map<String, Object> completed = center.uploads.status(uploadId);
+        assertEquals("COMPLETED", completed.get("status"));
+        assertEquals("SEQUENTIAL", completed.get("uploadMode"));
+        assertEquals(1, storage.bytes.size());
+        assertEquals(3, storage.writes.get());
+        String reference = (String) ((Map<?, ?>) completed.get("file")).get("attAddr");
+        assertArrayEquals(CONTENT, download(reference));
+    }
+
+    @Test public void existingStagedUploadCanFinishAfterProviderDisablesParallelUpload() throws Exception {
+        String uploadId = init();
+        Map<String, Object> first = center.uploads.stagedPart(uploadId, 1, part(1), null);
+        assertEquals("STAGED", first.get("uploadMode"));
+
+        storage.parallelUpload = false;
+        center.uploads.stagedPart(uploadId, 2, part(2), null);
+        Map<String, Object> last = center.uploads.stagedPart(uploadId, 3, part(3), null);
+        assertEquals("STAGED", last.get("uploadMode"));
+        assertEquals(10L, last.get("confirmedOffset"));
+
+        assertEquals("VERIFYING", center.uploads.complete(uploadId).get("status"));
+        worker.run(true);
+
+        Map<String, Object> completed = center.uploads.status(uploadId);
+        assertEquals("COMPLETED", completed.get("status"));
+        assertEquals("STAGED", completed.get("uploadMode"));
+        String reference = (String) ((Map<?, ?>) completed.get("file")).get("attAddr");
+        assertArrayEquals(CONTENT, download(reference));
+    }
+
     @Test public void acceptsStagedPartsOutOfOrderMergesThemAndCleansOnlyPartCopies() throws Exception {
         String uploadId = init();
         Map<String, Object> initial = center.uploads.status(uploadId);

@@ -440,7 +440,10 @@ export class UploadTask {
         continue;
       }
       const remaining = Math.ceil((size - offset) / chunkSize);
-      const count = Math.min(this.batchUploadParts, remaining);
+      // Sequential providers use one HTTP request per part. Older servers rely on the
+      // advertised batch size, so new tasks also keep the default configured to one.
+      const count = task.uploadMode === 'SEQUENTIAL'
+        ? 1 : Math.min(this.batchUploadParts, remaining);
       const end = Math.min(size, offset + count * chunkSize);
       const onProgress = fraction => {
         if (signal.aborted) return;

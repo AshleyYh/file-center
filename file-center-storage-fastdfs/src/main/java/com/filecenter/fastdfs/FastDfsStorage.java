@@ -6,6 +6,7 @@ import com.github.tobato.fastdfs.domain.fdfs.GroupState;
 import com.github.tobato.fastdfs.domain.fdfs.StorePath;
 import com.github.tobato.fastdfs.domain.proto.ErrorCodeConstants;
 import com.github.tobato.fastdfs.domain.proto.storage.FdfsInputStream;
+import com.github.tobato.fastdfs.exception.FdfsIOException;
 import com.github.tobato.fastdfs.exception.FdfsServerException;
 import com.github.tobato.fastdfs.exception.FdfsUnavailableException;
 import com.github.tobato.fastdfs.service.AppendFileStorageClient;
@@ -20,6 +21,8 @@ import java.util.Map;
 import java.util.function.Supplier;
 
 public final class FastDfsStorage implements StorageProvider {
+    private static final int SIZE_QUERY_ATTEMPTS = 2;
+
     private final String id;
     private final String group;
     private final AppendFileStorageClient client;
@@ -34,6 +37,8 @@ public final class FastDfsStorage implements StorageProvider {
 
     @Override public String id() { return id; }
     @Override public String type() { return "fastdfs"; }
+    @Override public boolean supportsParallelUpload() { return false; }
+    @Override public boolean supportsBatchedAppend() { return false; }
 
     @Override
     public Map<String, Object> status() {
@@ -89,6 +94,10 @@ public final class FastDfsStorage implements StorageProvider {
         if (actual < offset || actual > end) {
             throw new ApiException(503, "存储进度异常，请稍后重试");
         }
+        if (actual == end) {
+            // The storage may have committed the part before the previous response was lost.
+            return;
+        }
         // A retry can overwrite a partial or unacknowledged chunk in place. In client 1.26.6
         // a nonzero truncate incorrectly adds the retained bytes to the request length.
         client.modifyFile(group, path, part, size, offset);
@@ -103,7 +112,15 @@ public final class FastDfsStorage implements StorageProvider {
     }
 
     private long fileSize(String path) {
-        return storageCall(() -> client.queryFileInfo(group, path)).getFileSize();
+        for (int attempt = 1; ; attempt++) {
+            try {
+                return storageCall(() -> client.queryFileInfo(group, path)).getFileSize();
+            } catch (FdfsIOException failure) {
+                if (attempt >= SIZE_QUERY_ATTEMPTS) {
+                    throw failure;
+                }
+            }
+        }
     }
 
     // Preserve the distinction between missing content and temporary storage failures for package jobs.

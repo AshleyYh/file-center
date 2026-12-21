@@ -5,6 +5,8 @@ import com.filecenter.core.FilePermissionProvider.Action;
 import com.filecenter.core.FileSupport;
 import com.filecenter.core.StorageProvider;
 import com.filecenter.persistence.FileStore;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.transaction.support.TransactionSynchronizationAdapter;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
@@ -32,6 +34,7 @@ import static com.filecenter.spring.FileCenterSettings.Scope;
 
 final class UploadService {
     private static final String TASK = "fc_upload_task";
+    private static final Logger log = LoggerFactory.getLogger(UploadService.class);
     private final FileAccess access;
     private final FileCenterSettings config;
     private final FileStore db;
@@ -118,11 +121,10 @@ final class UploadService {
             long storedSize;
             try {
                 storedSize = access.storage.get(provider).size(text(match, "storage_key"));
-            } catch (ApiException missing) {
-                if (missing.getStatus() == 404) {
-                    continue;
-                }
-                throw missing;
+            } catch (RuntimeException unavailable) {
+                log.warn("Skip instant reuse after storage size check failed, provider={}, fileId={}",
+                        provider, match.get("id"), unavailable);
+                return null;
             }
             if (storedSize == input.size) {
                 return text(source, "object_id");
@@ -183,8 +185,14 @@ final class UploadService {
                 ? progress.confirmedOffset : task.get("confirmed_offset"));
         result.put("uploadedParts", progress.parts);
         result.put("uploadedBytes", progress.bytes);
-        result.put("uploadMode", staged ? "STAGED"
-                : task.get("storage_key") != null ? "SEQUENTIAL" : "AUTO");
+        String mode = "AUTO";
+        if (staged) {
+            mode = "STAGED";
+        } else if (task.get("storage_key") != null
+                || !access.storage.get(text(task, "provider")).supportsParallelUpload()) {
+            mode = "SEQUENTIAL";
+        }
+        result.put("uploadMode", mode);
         result.put("error", task.get("error"));
         if ("COMPLETED".equals(task.get("status"))) {
             Map<String, Object> file = db.row("fc_file", text(task, "file_id"), false);
@@ -373,6 +381,11 @@ final class UploadService {
                 taskId) != null) {
             throw new ApiException(409, "该任务已使用串行分片上传，不能切换上传方式");
         }
+        if (!access.storage.get(text(task, "provider")).supportsParallelUpload()
+                && db.find("SELECT part_number FROM fc_upload_part WHERE upload_id=? AND storage_key IS NOT NULL LIMIT 1",
+                taskId) == null) {
+            throw new ApiException(409, "该文件存储仅支持顺序追加上传");
+        }
     }
 
     private Map<String, Object> stagedRetry(Map<String, Object> task, Map<String, Object> previous,
@@ -405,6 +418,9 @@ final class UploadService {
         }
         if (files.size() > config.partsPerRequest) {
             throw new ApiException(400, "单次提交的分片数量超过限制");
+        }
+        if (files.size() > 1 && !access.storage.get(text(task, "provider")).supportsBatchedAppend()) {
+            throw new ApiException(400, "该文件存储仅支持单分片顺序上传");
         }
         long total = number(task, "size_bytes");
         long chunk = number(task, "chunk_size");

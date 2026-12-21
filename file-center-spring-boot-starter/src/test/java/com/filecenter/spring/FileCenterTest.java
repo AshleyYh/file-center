@@ -876,6 +876,24 @@ public class FileCenterTest implements FileIdentityProvider, FilePermissionProvi
                 "SELECT COUNT(*) FROM fc_upload_task WHERE storage_key IS NOT NULL", Integer.class));
     }
 
+    @Test public void storageSizeFailureDuringInstantCheckFallsBackToANewUpload() throws Exception {
+        upload(request());
+        storage.runtimeSizeFailures = 1;
+        Map<String, Object> task = first.uploads.init(request());
+        assertEquals("UPLOADING", task.get("status"));
+        String id = (String) task.get("uploadId");
+        for (int number = 1; number <= 3; number++) {
+            first.uploads.part(id, number, part(number), null);
+        }
+        first.uploads.complete(id);
+        worker(second).run(true);
+        Map<String, Object> completed = first.uploads.status(id);
+        assertEquals("COMPLETED", completed.get("status"));
+        assertEquals(0, storage.runtimeSizeFailures);
+        assertArrayEquals(VIDEO,
+                read(ticket(reference(completed)), "GET", null).getContentAsByteArray());
+    }
+
     @Test public void springMvcContractAndSwitches() throws Exception {
         MockMvc mvc = MockMvcBuilders.standaloneSetup(new FileCenterController(first))
                 .setControllerAdvice(new FileCenterErrors()).addPlaceholderValue("file-center.api-prefix", BASE).build();

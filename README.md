@@ -88,7 +88,7 @@ PostgreSQL/Vastbase 的每份升级脚本都是一条完整的 `DO '...'` 语句
 | `file-center.upload.chunk-size` | 分片大小，默认 `5MB` |
 | `file-center.upload.max-file-size` | 单文件上限，默认 `10GB` |
 | `file-center.upload.max-concurrent-files` | 单页面并发文件数，默认 `3` |
-| `file-center.upload.parts-per-request` | 兼容串行模式下单个批量请求携带的分片数，默认 `3`，范围 `1..50` |
+| `file-center.upload.parts-per-request` | 兼容批量接口在单个请求中携带的分片数，默认 `1`，范围 `1..50`；FastDFS 始终一片一请求 |
 | `file-center.upload.max-concurrent-parts` | 同一文件同时传输的独立分片请求数，默认 `3`，范围 `1..50`；设为 `1` 时新任务使用兼容串行流程，已进入 staged 模式的任务继续逐片走 staged 接口 |
 | `file-center.upload.max-retries` | 网络重试次数，默认 `3` |
 | `file-center.upload.task-expire` | 未完成任务有效期，默认 `7d` |
@@ -111,7 +111,7 @@ PostgreSQL/Vastbase 的每份升级脚本都是一条完整的 `DO '...'` 语句
 
 `auth.enabled=false` 时模块以 `anonymous` 身份运行，不再允许秒传，打包任务也归入这个共享身份，所有调用方会看到同一份 `anonymous` 任务列表；`permission-enabled=false` 只跳过业务回调，身份检查仍然有效。管理接口始终要求管理员身份，不随这两个开关放开。
 
-**宿主 multipart 限制。** Spring Boot 2.3 默认的单文件 multipart 上限是 `1MB`，会早于 Starter 拒绝拦截默认 `5MB` 分片。宿主需要把单文件上限设为不小于 `file-center.upload.chunk-size`，并让 `max-request-size` 至少容纳 `parts-per-request × chunk-size` 及表单开销，例如：
+**宿主 multipart 限制。** Spring Boot 2.3 默认的单文件 multipart 上限是 `1MB`，会早于 Starter 拒绝拦截默认 `5MB` 分片。宿主需要把单文件上限设为不小于 `file-center.upload.chunk-size`，并让 `max-request-size` 至少容纳一个分片及表单开销；启用多片批量接口的存储再按 `parts-per-request` 放宽，例如：
 
 ```properties
 spring.servlet.multipart.max-file-size=20MB
@@ -120,7 +120,9 @@ spring.servlet.multipart.max-request-size=100MB
 
 **秒传与隐私。** 只有同一用户仍有权访问、且大小/摘要/扩展名和存储对象校验一致的文件才会在初始化阶段复用。其他用户上传相同内容时必须实际发送分片，完成校验后才在物理层去重。给普通用户的接口和页面只返回“文件上传成功”，不在任务进度、页面提示或普通用户接口中返回秒传命中标识。管理页可以查看 `instant_hit`，但需要管理员权限。
 
-**新增存储。** 实现 `StorageFactory` 与 `StorageProvider` 即可接入 MinIO 等其他存储。`StorageProvider` 需要提供原子/可恢复的写入、按偏移读取、长度查询、删除和状态查询；适配器自行处理 SDK 的重试、连接失效和短读。托管在 Spring 容器中的 `StorageFactory` 会被自动发现，随后配置新的 provider ID 即可。
+**新增存储。** 实现 `StorageFactory` 与 `StorageProvider` 即可接入 MinIO 等其他存储。`StorageProvider` 需要提供原子/可恢复的写入、按偏移读取、长度查询、删除和状态查询；适配器自行处理 SDK 的重试、连接失效和短读。支持并行暂存或单请求多片的适配器分别保持 `supportsParallelUpload=true`、`supportsBatchedAppend=true`；FastDFS 将两者声明为 `false`，新任务逐片顺序写入。托管在 Spring 容器中的 `StorageFactory` 会被自动发现，随后配置新的 provider ID 即可。
+
+**FastDFS 连接复用。** 适配器默认把 `fdfs.pool.test-on-borrow` 设为 `true`，在借出连接时先检查连接是否仍被存储节点接受，避免上传过程中连续借到已失效的空闲连接。需要覆盖该默认值时显式设置 `fdfs.pool.test-on-borrow=false`；生产建议保持开启。
 
 ## 主要接口
 
@@ -150,13 +152,13 @@ spring.servlet.multipart.max-request-size=100MB
 
 管理接口位于 `/admin` 下，所有方法先校验管理员身份；读取文件内容仍检查 `fileCenter:download`。管理页不通过前端拼装 FastDFS Key 下载文件，而是先请求短期票据。
 
-**上传并发。** Web 和 uni-app/Android SDK 对只有一片的新文件使用 `/parts/1`，服务端直接校验已写入的文件。多片文件在服务端返回的 `parallelUploadParts` 大于 `1` 时使用 `/staged-parts/{number}`，每片独立发起 HTTP 请求。默认同时上传 `3` 个文件，每个文件最多同时传 `3` 片。单页最多有 `9` 个在途分片请求，实际并发数还受浏览器和网关限制。
+**上传并发。** Web 和 uni-app/Android SDK 对只有一片的新文件使用 `/parts/1`，服务端直接校验已写入的文件。支持并行分片的存储会在服务端返回 `parallelUploadParts` 大于 `1` 时使用 `/staged-parts/{number}`，每片独立发起 HTTP 请求。FastDFS 新任务返回 `uploadMode=SEQUENTIAL`，每个文件一次只发起一个 HTTP 请求并只追加一个分片；单页仍可同时上传多个文件。其他存储默认每个文件最多同时传 `3` 片，实际并发数还受浏览器和网关限制。
 
 每片写入独立存储对象，服务端允许乱序登记片号。`confirmedOffset` 表示从第 1 片开始连续到齐的字节数，`uploadedParts` 和 `uploadedBytes` 表示所有已保存的片号与字节数。断点续传会跳过已保存的片号。
 
 全部片号连续到齐后，客户端调用完成接口。后台任务逐片核对长度和 SHA-256，按片号合并到节点临时文件并计算整文件 SHA-256，再写入最终对象；发布事务同时校验任务状态和 SQL 租约，取消或失去租约的旧任务不会产生 `fc_file`。合并完成后会回收独立分片对象，去重产生的多余最终副本也会在终态清理。任务一旦写入 staged 分片，后续不能再切回串行接口，反向切换也会返回 HTTP `409`，避免混合写入不可恢复的乱序对象。
 
-新任务在 `max-concurrent-parts=1`、任务已处于 `SEQUENTIAL` 模式或旧服务未返回 `parallelUploadParts` 时，SDK 继续使用兼容流程：Web SDK 优先按 `batchUploadParts` 在单个请求中发送连续分片并由服务端顺序落盘，uni-app/Android SDK 使用单分片接口；更旧的服务仍会回退到单分片接口。已经存在 staged 分片的任务即使之后把并发数改成 `1`，也会继续以单路请求调用 staged 接口，避免与旧接口混用。升级时应先执行数据库脚本并更新全部后端节点，再发布新前端，避免前端从新节点读到并行配置后，请求被旧节点当作未知接口处理。后端兼容现有串行任务和旧客户端。
+任务为 `SEQUENTIAL`、存储不支持并行分片或服务未返回 `parallelUploadParts` 时使用顺序流程。Web SDK 对 `SEQUENTIAL` 任务始终一片一请求，即使旧配置仍返回 `batchUploadParts > 1`；支持批量顺序落盘的存储才使用 `/parts` 批量接口，FastDFS 适配器会在服务端拒绝多片请求。uni-app/Android SDK 使用单分片接口。已经存在 staged 分片的任务即使之后把并发数改成 `1`，也会继续以单路请求调用 staged 接口，避免与旧接口混用。升级时应先执行数据库脚本并更新全部后端节点，再发布新前端，避免前端从新节点读到并行配置后，请求被旧节点当作未知接口处理。后端兼容现有串行任务和旧客户端。
 
 合并分片及异步打包时，处理节点会在 `java.io.tmpdir` 创建完整的临时文件。部署时按每个节点同时处理的文件和 ZIP 大小预留磁盘空间。FastDFS 在清理前会同时保存独立分片与最终文件。存储适配器应为每次写入生成独立 Key。清理临时分片前会检查其他数据库引用。
 

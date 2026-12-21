@@ -25,18 +25,27 @@ final class MemoryStorage implements StorageProvider {
     long lastLength;
     volatile int readFailures;
     volatile int sizeFailures;
+    volatile int runtimeSizeFailures;
     volatile Runnable beforeSize;
     volatile Runnable afterZipPut;
     volatile Runnable afterPut;
     volatile boolean fixedKey;
+    volatile boolean parallelUpload = true;
+    volatile boolean batchedAppend = true;
 
     @Override public String id() { return "memory"; }
     @Override public String type() { return "test"; }
+    @Override public boolean supportsParallelUpload() { return parallelUpload; }
+    @Override public boolean supportsBatchedAppend() { return batchedAppend; }
     @Override public Map<String, Object> status() { return Collections.singletonMap("available", true); }
     @Override public long size(String key) {
         sizeQueries.incrementAndGet();
         Runnable hook = beforeSize;
         if (hook != null) hook.run();
+        if (runtimeSizeFailures > 0) {
+            runtimeSizeFailures--;
+            throw new IllegalStateException("FastDFS connection failed while reading response");
+        }
         if (sizeFailures > 0) {
             sizeFailures--;
             throw new ApiException(503, "存储暂时不可用");

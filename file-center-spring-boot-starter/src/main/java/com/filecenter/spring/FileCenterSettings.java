@@ -44,7 +44,7 @@ public final class FileCenterSettings {
         threshold = bytes("upload.chunk-threshold", "5MB");
         concurrency = Integer.parseInt(get("upload.max-concurrent-files", "3"));
         retries = Integer.parseInt(get("upload.max-retries", "3"));
-        partsPerRequest = Integer.parseInt(get("upload.parts-per-request", "3"));
+        partsPerRequest = Integer.parseInt(get("upload.parts-per-request", "1"));
         parallelParts = Integer.parseInt(get("upload.max-concurrent-parts", "3"));
         auth = enabled("auth.enabled");
         permissions = auth && enabled("auth.permission-enabled");

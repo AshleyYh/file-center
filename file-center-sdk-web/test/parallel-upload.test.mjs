@@ -433,11 +433,16 @@ test('a 409 followed by SEQUENTIAL stops staged requests and resumes at the conf
     if (path === '/uploads/task') {
       return uploadState(file.size, 8, [], { uploadMode: 'SEQUENTIAL', confirmedOffset: 8 });
     }
-    if (path === '/uploads/task/parts') {
-      assert.deepEqual(aborted, [2, 3]);
-      assert.equal(options.body.get('startNumber'), '2');
-      assert.equal(options.body.getAll('files').length, 3);
-      return uploadState(file.size, 8, [], { uploadMode: 'SEQUENTIAL', confirmedOffset: file.size });
+    const part = path.match(/^\/uploads\/task\/parts\/([234])$/);
+    if (part) {
+      assert.deepEqual([...aborted].sort(), [2, 3]);
+      assert.equal(options.body.has('files'), false);
+      const number = Number(part[1]);
+      assert.equal(options.body.get('file').size, 8);
+      return uploadState(file.size, 8, [], {
+        uploadMode: 'SEQUENTIAL',
+        confirmedOffset: number * 8
+      });
     }
     if (path === '/uploads/task/complete') return completed(file.name, file.size);
     throw new Error('unexpected ' + path);
@@ -454,12 +459,15 @@ test('SEQUENTIAL upload mode never mixes staged and sequential part endpoints', 
     if (path === '/uploads/init') {
       return uploadState(16, 8, [], { uploadMode: 'SEQUENTIAL' });
     }
-    if (path === '/uploads/task/parts') {
-      const entries = [...options.body.entries()];
-      assert.equal(entries[0][0], 'startNumber');
-      assert.equal(entries[0][1], '1');
-      assert.equal(entries.filter(([key]) => key === 'files').length, 2);
-      return uploadState(16, 8, [1, 2], { uploadMode: 'SEQUENTIAL' });
+    const part = path.match(/^\/uploads\/task\/parts\/([12])$/);
+    if (part) {
+      assert.equal(options.body.has('files'), false);
+      assert.equal(options.body.get('file').size, 8);
+      const number = Number(part[1]);
+      return uploadState(16, 8, [], {
+        uploadMode: 'SEQUENTIAL',
+        confirmedOffset: number * 8
+      });
     }
     if (path === '/uploads/task/complete') {
       return { ...completed('sequential.mp4', 16), uploadMode: 'SEQUENTIAL' };
@@ -470,7 +478,10 @@ test('SEQUENTIAL upload mode never mixes staged and sequential part endpoints', 
   await upload(client, file);
   assert.equal(calls.some(call => call.path.includes('/staged-parts/')), false);
   assert.deepEqual(calls.map(call => call.path), [
-    '/uploads/init', '/uploads/task/parts', '/uploads/task/complete'
+    '/uploads/init',
+    '/uploads/task/parts/1',
+    '/uploads/task/parts/2',
+    '/uploads/task/complete'
   ]);
 });
 

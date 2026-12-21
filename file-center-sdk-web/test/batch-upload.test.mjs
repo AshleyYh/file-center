@@ -172,6 +172,34 @@ test('a batch that includes the shorter final slice is accepted at the full file
   assert.deepEqual(await upload(client, file), completed('tail.mp4', 18).file);
 });
 
+test('sequential tasks send one part per request even when batch uploads are configured', async () => {
+  const file = new File(['aaaaaaaabbbbbbbbcccccccc'], 'sequential.mp4');
+  let confirmed = 0;
+  const { client, calls } = setup({ batchUploadParts: 3 }, async (path, options) => {
+    if (path === '/uploads/init') {
+      return { ...state(0, 24), uploadMode: 'SEQUENTIAL' };
+    }
+    const part = path.match(/^\/uploads\/task\/parts\/([123])$/);
+    if (part) {
+      assert.equal(options.body.has('files'), false);
+      assert.equal(options.body.get('file').size, 8);
+      confirmed += 8;
+      return { ...state(confirmed, 24), uploadMode: 'SEQUENTIAL' };
+    }
+    if (path === '/uploads/task/complete') return completed('sequential.mp4', 24);
+    throw new Error('unexpected ' + path);
+  });
+
+  assert.deepEqual(await upload(client, file), completed('sequential.mp4', 24).file);
+  assert.deepEqual(calls.map(call => call.path), [
+    '/uploads/init',
+    '/uploads/task/parts/1',
+    '/uploads/task/parts/2',
+    '/uploads/task/parts/3',
+    '/uploads/task/complete'
+  ]);
+});
+
 test('different files still run concurrently while one file sends only one batch at a time', async () => {
   const shared = setup({ batchUploadParts: 3 }, async (path, options) => {
     if (path === '/uploads/init') {
