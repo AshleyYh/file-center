@@ -92,7 +92,8 @@ final class Lifecycle {
         db.jdbc.update("UPDATE fc_upload_task SET status='CANCELLED',updated_at=CURRENT_TIMESTAMP WHERE project_id=? " +
                 "AND status='UPLOADING' AND expires_at<CURRENT_TIMESTAMP", db.project);
         clearCopies("fc_upload_task", "status IN ('COMPLETED','FAILED','CANCELLED')");
-        clearCopies("fc_download_task", "status='COMPLETED' AND expires_at<CURRENT_TIMESTAMP");
+        clearStagedParts();
+        clearCopies("fc_download_task", "status IN ('COMPLETED','EXPIRED') AND expires_at<=CURRENT_TIMESTAMP");
         expireFiles("UNBOUND", Timestamp.from(Instant.now().minus(settings.unboundTtl)));
         expireFiles("TRASH", Timestamp.from(Instant.now().minus(settings.trashTtl)));
         List<String> objects = db.jdbc.queryForList("SELECT id FROM fc_file_object WHERE project_id=? AND status='DELETING' LIMIT 100",
@@ -101,10 +102,12 @@ final class Lifecycle {
             discard("fc_file_object", id, true);
         }
         Timestamp cutoff = Timestamp.from(Instant.now().minus(settings.historyTtl));
-        for (String table : new String[]{"fc_upload_task", "fc_download_task"}) {
-            db.jdbc.update("DELETE FROM " + table + " WHERE project_id=? AND status IN ('CANCELLED','COMPLETED','FAILED') " +
-                    "AND storage_key IS NULL AND updated_at<? AND expires_at<CURRENT_TIMESTAMP", db.project, cutoff);
-        }
+        db.jdbc.update("DELETE FROM fc_upload_task WHERE project_id=? AND status IN ('CANCELLED','COMPLETED','FAILED') " +
+                "AND storage_key IS NULL AND updated_at<? AND expires_at<CURRENT_TIMESTAMP " +
+                "AND NOT EXISTS (SELECT 1 FROM fc_upload_part p WHERE p.upload_id=fc_upload_task.id " +
+                "AND p.storage_key IS NOT NULL)", db.project, cutoff);
+        db.jdbc.update("DELETE FROM fc_download_task WHERE project_id=? AND status IN ('CANCELLED','COMPLETED','FAILED','EXPIRED') " +
+                "AND storage_key IS NULL AND updated_at<? AND expires_at<CURRENT_TIMESTAMP", db.project, cutoff);
         db.jdbc.update("DELETE FROM fc_operation_log WHERE project_id=? AND created_at<?", db.project, cutoff);
     }
 
@@ -113,6 +116,43 @@ final class Lifecycle {
                 condition + " LIMIT 100", String.class, db.project);
         for (String id : ids) {
             discard(table, id, false);
+        }
+    }
+
+    private void clearStagedParts() {
+        List<Map<String, Object>> parts = db.jdbc.queryForList(
+                "SELECT p.upload_id,p.part_number FROM fc_upload_part p JOIN fc_upload_task t ON t.id=p.upload_id " +
+                        "WHERE t.project_id=? AND t.status IN ('COMPLETED','FAILED','CANCELLED') " +
+                        "AND p.storage_key IS NOT NULL ORDER BY p.upload_id,p.part_number LIMIT 100", db.project);
+        for (Map<String, Object> part : parts) {
+            discardStagedPart(text(part, "upload_id"), ((Number) part.get("part_number")).intValue());
+        }
+    }
+
+    private void discardStagedPart(String uploadId, int partNumber) {
+        try {
+            db.tx(() -> {
+                Map<String, Object> task = db.find("SELECT provider FROM fc_upload_task WHERE project_id=? AND id=? " +
+                        "AND status IN ('COMPLETED','FAILED','CANCELLED') FOR UPDATE", db.project, uploadId);
+                if (task == null) {
+                    return null;
+                }
+                Map<String, Object> part = db.find("SELECT storage_key FROM fc_upload_part " +
+                        "WHERE upload_id=? AND part_number=? FOR UPDATE", uploadId, partNumber);
+                if (part == null || part.get("storage_key") == null) {
+                    return null;
+                }
+                String key = text(part, "storage_key");
+                String provider = text(task, "provider");
+                if (!StorageReferences.existsElsewhere(db, provider, key, uploadId, partNumber)) {
+                    access.storage.get(provider).delete(key);
+                }
+                db.jdbc.update("UPDATE fc_upload_part SET storage_key=NULL WHERE upload_id=? AND part_number=? AND storage_key=?",
+                        uploadId, partNumber, key);
+                return null;
+            });
+        } catch (RuntimeException e) {
+            log.warn("Retry staged upload cleanup on next pass, uploadId={}, part={}", uploadId, partNumber, e);
         }
     }
 

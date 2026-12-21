@@ -1,6 +1,8 @@
 import { Sha256 } from './sha256.js';
 import { wait } from './request.js';
 
+const MAX_PARALLEL_UPLOAD_PARTS = 50;
+
 function newId() {
   const bytes = crypto.getRandomValues(new Uint8Array(16));
   return Array.from(bytes, value => ('0' + value.toString(16)).slice(-2)).join('');
@@ -48,6 +50,44 @@ function validate(file, config) {
   }
 }
 
+function partSize(number, fileSize, chunkSize) {
+  const start = (number - 1) * chunkSize;
+  return Math.min(chunkSize, fileSize - start);
+}
+
+function uploadedPartNumbers(task, fileSize, chunkSize) {
+  const totalParts = Math.ceil(fileSize / chunkSize);
+  const numbers = new Set();
+  if (Array.isArray(task.uploadedParts)) {
+    for (const value of task.uploadedParts) {
+      const number = Number(value);
+      if (Number.isInteger(number) && number >= 1 && number <= totalParts) {
+        numbers.add(number);
+      }
+    }
+  } else {
+    const uploadedBytes = Number(task.uploadedBytes);
+    if (Number.isSafeInteger(uploadedBytes) && uploadedBytes >= 0) {
+      let covered = 0;
+      for (let number = 1; number <= totalParts; number++) {
+        covered += partSize(number, fileSize, chunkSize);
+        if (uploadedBytes < covered) break;
+        numbers.add(number);
+      }
+    }
+  }
+  const confirmedOffset = Number(task.confirmedOffset);
+  if (Number.isSafeInteger(confirmedOffset) && confirmedOffset > 0) {
+    let end = 0;
+    for (let number = 1; number <= totalParts; number++) {
+      end += partSize(number, fileSize, chunkSize);
+      if (end > confirmedOffset) break;
+      numbers.add(number);
+    }
+  }
+  return numbers;
+}
+
 export class UploadTask {
   constructor(client, file, context, onChange) {
     this.client = client;
@@ -59,6 +99,9 @@ export class UploadTask {
     this.percent = 0;
     this.hashPercent = 0;
     this.retries = 3;
+    this.batchUploadParts = 1;
+    this.parallelUploadParts = 1;
+    this.activeControllers = new Set();
   }
 
   update(status, values = {}) {
@@ -83,6 +126,7 @@ export class UploadTask {
     const index = this.client.pending.indexOf(this);
     if (index >= 0) this.client.pending.splice(index, 1);
     if (this.controller) this.controller.abort();
+    for (const controller of this.activeControllers) controller.abort();
   }
 
   // A paused task keeps its own slot until its form is closed or it is cancelled.
@@ -159,6 +203,164 @@ export class UploadTask {
     }
   }
 
+  async queryState(signal) {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        const task = await this.client.send(this.path, { owner: this.owner, signal });
+        if (!task || task.uploadId !== this.uploadId) throw new Error('上传任务信息不一致');
+        return task;
+      } catch (error) {
+        const transient = [0, 408, 429].includes(error.status) || error.status >= 500;
+        if (signal.aborted || !transient || attempt >= this.retries) throw error;
+        await wait(Math.min(8000, 500 * Math.pow(2, attempt)), signal);
+      }
+    }
+  }
+
+  partUploaded(task, number) {
+    if (task.status === 'COMPLETED') return true;
+    return uploadedPartNumbers(task, this.file.size, Number(task.chunkSize)).has(number);
+  }
+
+  async uploadStagedPart(signal, number, chunkSize, onProgress) {
+    const start = (number - 1) * chunkSize;
+    const end = Math.min(start + chunkSize, this.file.size);
+    for (let attempt = 0; ; attempt++) {
+      if (signal.aborted) throw new Error('请求已中止');
+      const body = new FormData();
+      body.append('file', this.file.slice(start, end), this.file.name);
+      try {
+        const task = await this.client.send(this.path + '/staged-parts/' + number, {
+          method: 'POST', body, onProgress, owner: this.owner, signal
+        });
+        if (!task || task.uploadId !== this.uploadId) throw new Error('上传任务信息不一致');
+        return task;
+      } catch (error) {
+        const transient = [0, 408, 429].includes(error.status) || error.status >= 500;
+        if (signal.aborted) throw error;
+        if (!transient && error.status !== 409) throw error;
+        const current = await this.queryState(signal);
+        if (this.partUploaded(current, number) ||
+            current.uploadMode === 'SEQUENTIAL' || current.status !== 'UPLOADING') {
+          return current;
+        }
+        if (attempt >= this.retries) throw error;
+        await wait(Math.min(8000, 500 * Math.pow(2, attempt)), signal);
+      }
+    }
+  }
+
+  async uploadStagedParts(signal, task) {
+    const size = this.file.size;
+    const chunkSize = Number(task.chunkSize);
+    const totalParts = Math.ceil(size / chunkSize);
+    const completed = new Set();
+    let completedBytes = 0;
+    const confirm = number => {
+      if (completed.has(number)) return;
+      completed.add(number);
+      completedBytes += partSize(number, size, chunkSize);
+    };
+    for (const number of uploadedPartNumbers(task, size, chunkSize)) confirm(number);
+    const missing = [];
+    for (let number = 1; number <= totalParts; number++) {
+      if (!completed.has(number)) missing.push(number);
+    }
+    if (!missing.length) {
+      if (task.status === 'UPLOADING' && Number(task.confirmedOffset) < size) {
+        throw new Error('分片未确认，请重试');
+      }
+      return task;
+    }
+
+    const batch = new AbortController();
+    const abortBatch = () => batch.abort();
+    if (signal.aborted) batch.abort();
+    else signal.addEventListener('abort', abortBatch, { once: true });
+    this.activeControllers.add(batch);
+
+    let next = 0;
+    let fatalError = null;
+    let stoppedTask = null;
+    let current = task;
+    const activeProgress = new Map();
+
+    const reportProgress = () => {
+      if (signal.aborted || batch.signal.aborted) return;
+      let sent = completedBytes;
+      for (const [number, fraction] of activeProgress) {
+        if (!completed.has(number)) sent += fraction * partSize(number, size, chunkSize);
+      }
+      const percent = Math.floor(10 + 88 * Math.min(size, sent) / size);
+      if (percent > this.percent) this.update('uploading', { percent });
+    };
+
+    const claim = () => {
+      while (next < missing.length) {
+        const number = missing[next++];
+        if (!completed.has(number)) return number;
+      }
+      return null;
+    };
+
+    const uploadWorker = async () => {
+      while (!batch.signal.aborted) {
+        const number = claim();
+        if (number === null) return;
+        activeProgress.set(number, 0);
+        reportProgress();
+        try {
+          const updated = await this.uploadStagedPart(batch.signal, number, chunkSize, fraction => {
+            if (signal.aborted || batch.signal.aborted) return;
+            const value = Math.max(0, Math.min(1, Number(fraction) || 0));
+            activeProgress.set(number, Math.max(activeProgress.get(number) || 0, value));
+            reportProgress();
+          });
+          activeProgress.delete(number);
+          if (fatalError || stoppedTask || signal.aborted || batch.signal.aborted) return;
+          if (updated.uploadMode === 'SEQUENTIAL' || updated.status !== 'UPLOADING') {
+            stoppedTask = updated;
+            batch.abort();
+            return;
+          }
+          // A response may also confirm a peer whose own response is still in flight.
+          confirm(number);
+          for (const saved of uploadedPartNumbers(updated, size, chunkSize)) confirm(saved);
+          if (Number(updated.confirmedOffset) >= Number(current.confirmedOffset)) current = updated;
+          reportProgress();
+        } catch (error) {
+          activeProgress.delete(number);
+          if (signal.aborted || batch.signal.aborted || fatalError || stoppedTask) return;
+          fatalError = error;
+          batch.abort();
+        }
+      }
+    };
+
+    try {
+      const workers = Math.min(this.parallelUploadParts, missing.length);
+      await Promise.all(Array.from({ length: workers }, () => uploadWorker()));
+    } finally {
+      signal.removeEventListener('abort', abortBatch);
+      this.activeControllers.delete(batch);
+    }
+
+    if (signal.aborted) return null;
+    if (fatalError) throw fatalError;
+    if (stoppedTask) return stoppedTask;
+    if (!missing.every(number => completed.has(number))) {
+      throw new Error('分片未确认，请重试');
+    }
+    if (current.status === 'UPLOADING' && Number(current.confirmedOffset) < size) {
+      current = await this.queryState(signal);
+      if (current.uploadMode !== 'SEQUENTIAL' && current.status === 'UPLOADING' &&
+          Number(current.confirmedOffset) < size) {
+        throw new Error('分片未确认，请重试');
+      }
+    }
+    return current;
+  }
+
   async initialize(signal) {
     // Reuse the idempotent init endpoint so recovered IDs are checked against the
     // file digest, name and business context before any request can write bytes.
@@ -231,9 +433,15 @@ export class UploadTask {
         if (task.status === 'UPLOADING') throw new Error('文件尚未完成，请重试');
         continue;
       }
-      const end = Math.min(size, offset + chunkSize);
-      const body = new FormData();
-      body.append('file', this.file.slice(offset, end), this.file.name);
+      // A new single-part file can be verified in place without a staging copy.
+      if (task.uploadMode === 'STAGED' ||
+          (task.uploadMode !== 'SEQUENTIAL' && this.parallelUploadParts > 1 && size > chunkSize)) {
+        task = await this.uploadStagedParts(signal, task);
+        continue;
+      }
+      const remaining = Math.ceil((size - offset) / chunkSize);
+      const count = Math.min(this.batchUploadParts, remaining);
+      const end = Math.min(size, offset + count * chunkSize);
       const onProgress = fraction => {
         if (signal.aborted) return;
         const sent = offset + fraction * (end - offset);
@@ -242,11 +450,27 @@ export class UploadTask {
       };
       onProgress(0);
       const number = offset / chunkSize + 1;
-      task = await this.send(signal, this.path + '/parts/' + number, {
-        method: 'POST', body, onProgress, offset
-      });
-      if (task.status === 'UPLOADING' && task.confirmedOffset < end) {
-        throw new Error('分片未确认，请重试');
+      const body = new FormData();
+      let path = this.path + '/parts/' + number;
+      if (count > 1) {
+        body.append('startNumber', String(number));
+        for (let index = 0; index < count; index++) {
+          const start = offset + index * chunkSize;
+          body.append('files', this.file.slice(start, Math.min(start + chunkSize, size)), this.file.name);
+        }
+        path = this.path + '/parts';
+      } else {
+        body.append('file', this.file.slice(offset, end), this.file.name);
+      }
+      task = await this.send(signal, path, { method: 'POST', body, onProgress, offset });
+      if (task.status === 'UPLOADING') {
+        const confirmed = Number(task.confirmedOffset);
+        // A lost batch response may have committed only the first few slices. Resume from that
+        // confirmed prefix instead of discarding or retrying slices the server already wrote.
+        if (!Number.isSafeInteger(confirmed) || confirmed <= offset || confirmed > end ||
+            confirmed !== size && confirmed % chunkSize) {
+          throw new Error('分片未确认，请重试');
+        }
       }
     }
   }
@@ -262,6 +486,16 @@ export class UploadTask {
       this.client.limit = Math.max(1, Number(config.maxConcurrentFiles) || 3);
       this.client.drain();
       this.retries = Number.isInteger(config.maxRetries) ? config.maxRetries : 3;
+      const batchUploadParts = Number(config.batchUploadParts);
+      // An older server does not advertise batch support, so keep using the single-part endpoint.
+      this.batchUploadParts = Number.isSafeInteger(batchUploadParts) && batchUploadParts > 1
+        ? Math.min(batchUploadParts, 50)
+        : 1;
+      const parallelUploadParts = Number(config.parallelUploadParts);
+      // An older server does not advertise parallel staged parts, so retain the sequential flow.
+      this.parallelUploadParts = Number.isSafeInteger(parallelUploadParts) && parallelUploadParts > 1
+        ? Math.min(parallelUploadParts, MAX_PARALLEL_UPLOAD_PARTS)
+        : 1;
       validate(this.file, config);
       this.persist = config.resumeEnabled !== false;
       if (!this.sha256 && (this.persist || config.instantUploadEnabled !== false)) {

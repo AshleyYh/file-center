@@ -1,6 +1,6 @@
 # 文件中心
 
-独立的 Spring Boot Starter，用于文件分片上传、断点续传、同用户秒传、内容去重、带鉴权的下载、视频拖动播放和多文件打包下载。当前实现 FastDFS，存储适配通过 SPI 扩展。
+独立的 Spring Boot Starter，用于文件并发分片上传、断点续传、同用户秒传、内容去重、带鉴权的下载、视频拖动播放和多文件打包下载。当前实现 FastDFS，存储适配通过 SPI 扩展。
 
 ## 模块
 
@@ -24,11 +24,25 @@
    - `allowed` 判断用户能否对某个业务记录执行上传、绑定、下载、预览、打包或复用。
    - `legacy` 只返回已经属于该业务记录的旧文件引用，不能接受任意存储 Key。
    - `attachments` 返回该业务的当前附件清单，顺序即 ZIP 中的顺序。
+   - `packageName(scene, businessId)` 可返回宿主业务名称，默认“附件包.zip”。系统会清理路径字符，补上 `.zip` 后缀，将总长度限制在 250 个字符内，并在创建任务时保存名称。
    - `isReferenced` 在清理物理文件前检查宿主旧表是否仍有引用。
 4. 在保存业务表单的同一数据库事务中先写入业务附件表，再调用 `FileCenter.syncAttachments(scene, businessId, problemId, before, after)`。`before` 与 `after` 是 `fc:` 引用列表。绑定、解绑和回收判断在同一事务中完成。
 5. 需要长期保留宿主自己的附件行时，`FileCenter.downloadTo` 可在已授权的业务代码中读取新文件和已登记旧文件；批量写入响应前可用 `FileCenter.requireDownload` 先统一完成业务鉴权。
 
-宿主必须安装建表脚本。项目使用 PostgreSQL 时执行 [postgresql.sql](file-center-persistence/src/main/resources/file-center/postgresql.sql)；MySQL 使用 [mysql.sql](file-center-persistence/src/main/resources/file-center/mysql.sql)。脚本可重复执行，模块不会自动改表。
+部署前在宿主业务库执行相应脚本。已有文件中心表的环境需要先执行升级脚本再发布新版 Starter，初始化脚本中的 `CREATE TABLE IF NOT EXISTS` 会跳过已有表。
+
+| 数据库 | 新库初始化 | 已有文件中心升级 |
+| --- | --- | --- |
+| PostgreSQL | [postgresql.sql](file-center-persistence/src/main/resources/file-center/postgresql.sql) | [postgresql-upgrade-packages.sql](file-center-persistence/src/main/resources/file-center/postgresql-upgrade-packages.sql)、[postgresql-upgrade-parallel-uploads.sql](file-center-persistence/src/main/resources/file-center/postgresql-upgrade-parallel-uploads.sql) |
+| MySQL | [mysql.sql](file-center-persistence/src/main/resources/file-center/mysql.sql) | [mysql-upgrade-packages.sql](file-center-persistence/src/main/resources/file-center/mysql-upgrade-packages.sql)、[mysql-upgrade-parallel-uploads.sql](file-center-persistence/src/main/resources/file-center/mysql-upgrade-parallel-uploads.sql) |
+
+已有库请按以下顺序升级，两个脚本都可以重复执行。
+
+1. 将当前 schema 切换到已有的文件中心表所在位置。先执行 `upgrade-packages`，即使执行过旧版也要重跑，以补齐 `fc_download_item.problem_id`，供单文件重试和逐项鉴权使用。历史任务仅回填缺失的打包模式。
+2. 执行 `upgrade-parallel-uploads`，为 `fc_upload_part` 补齐 `storage_key` 及相关索引。旧串行分片的该字段为空，可以继续续传。
+3. 升级全部后端节点及后台任务进程，再更新全部 Web 节点和 Android 客户端。旧后端无法识别并行分片接口，旧任务进程会把单文件任务当成 ZIP 处理。
+
+PostgreSQL/Vastbase 的每份升级脚本都是一条完整的 `DO '...'` 语句，请全选整份执行。脚本按表的 `regclass` 查询 `pg_catalog.pg_attribute` 以确认列是否存在，用 `CREATE INDEX IF NOT EXISTS` 补齐索引。MySQL 脚本使用 `information_schema` 和动态 `PREPARE`。
 
 多实例共享同一业务库和 Redis。分片偏移、验证、发布、下载包和清理均落在共享表中；每个节点只运行有界工作线程，SQL 租约和条件更新避免重复发布或重复完成打包。FastDFS 的物理 Key 不返回给浏览器。
 
@@ -39,7 +53,7 @@
 - 稽核问题核实页（PC）与稽核问题步骤（Android）上传到新模块，支持多文件并发、暂停/继续、失败重试、取消、断点续传和完成后播放。
 - 问题核实页关闭再打开或重新选择相同文件时，以服务器确认的分片偏移为准；页面保存前会阻止仍有上传任务的提交。
 - 已保存附件与历史 `group1/M00/...` 文件都通过业务权限取短期访问票据；视频和音频支持拖动和重复读取，票据过期后重新签发。
-- 稽核案件包改为后端打包下载。小于阈值且全部为新文件时直接流式输出，需要合并旧文件或超过阈值时异步生成 ZIP。
+- 稽核单附件按文件大小分流，案件附件包按源文件总大小分流，包名为“稽核名称附件.zip”。PC 端在“我的下载任务” (`#/user/file-packages`) 查看进度、取消、重试或下载。Android 每 2 秒查询单文件任务，就绪后自动下载，等待超过 30 分钟时提示到 PC 端查看。
 - 管理页面在 `#/file-center/index`，提供文件、任务、回收站、操作日志、存储状态和当前配置查看。
 - 其他业务原先的上传、下载和文件字段继续按原接口运行。旧附件在新页面可预览或下载，但不会自动迁移到 `fc_file`。
 
@@ -74,6 +88,8 @@
 | `file-center.upload.chunk-size` | 分片大小，默认 `5MB` |
 | `file-center.upload.max-file-size` | 单文件上限，默认 `10GB` |
 | `file-center.upload.max-concurrent-files` | 单页面并发文件数，默认 `3` |
+| `file-center.upload.parts-per-request` | 兼容串行模式下单个批量请求携带的分片数，默认 `3`，范围 `1..50` |
+| `file-center.upload.max-concurrent-parts` | 同一文件同时传输的独立分片请求数，默认 `3`，范围 `1..50`；设为 `1` 时新任务使用兼容串行流程，已进入 staged 模式的任务继续逐片走 staged 接口 |
 | `file-center.upload.max-retries` | 网络重试次数，默认 `3` |
 | `file-center.upload.task-expire` | 未完成任务有效期，默认 `7d` |
 | `file-center.instant-upload.enabled` | 同用户秒传开关；关闭后仍可在完整上传校验后做物理去重 |
@@ -81,9 +97,10 @@
 | `file-center.deduplication.enabled` | 完整校验后的内容去重开关 |
 | `file-center.deduplication.scope` | `PROJECT`（默认）或 `USER`，算法为 SHA-256 |
 | `file-center.download.range-enabled` | HTTP `Range`、`206`、`HEAD` 和 `ETag` 支持 |
-| `file-center.download.async-zip-enabled` | 大包和含旧文件的包使用异步打包 |
-| `file-center.download.async-zip-threshold` | 异步打包的已知大小阈值，默认 `500MB` |
-| `file-center.download.package-expire` | 下载包有效期，默认 `24h` |
+| `file-center.download.async-zip-enabled` | 启用单文件后台准备和异步打包，默认 `true`。关闭后自动模式直接下载，显式异步打包返回 HTTP 400 |
+| `file-center.download.async-zip-threshold` | 单文件大小或 ZIP 源文件合计大小达到该值时转入后台，默认 `500MB`（524288000 字节） |
+| `file-center.download.package-max-attempts` | 后台下载任务最大执行次数，含首次执行，默认 `3`，最小为 `1` |
+| `file-center.download.package-expire` | 下载任务有效期，默认 `24h` |
 | `file-center.cleanup.enabled` | 过期任务、未引用文件、回收站和冗余副本清理 |
 | `file-center.cleanup.unbound-file-expire` | 未绑定文件保留时间，默认 `24h` |
 | `file-center.cleanup.recycle-bin-expire` | 回收站保留时间，默认 `30d` |
@@ -92,9 +109,9 @@
 | `file-center.admin.operation-log-enabled` | 是否记录上传、预览、下载、打包和清理日志 |
 | `file-center.legacy-provider` | 稽核业务历史附件使用的存储适配 ID，默认 `fastdfs-main` |
 
-`auth.enabled=false` 时模块以 `anonymous` 身份运行，不再允许秒传；`permission-enabled=false` 只跳过业务回调，身份检查仍然有效。管理接口始终要求管理员身份，不随这两个开关放开。
+`auth.enabled=false` 时模块以 `anonymous` 身份运行，不再允许秒传，打包任务也归入这个共享身份，所有调用方会看到同一份 `anonymous` 任务列表；`permission-enabled=false` 只跳过业务回调，身份检查仍然有效。管理接口始终要求管理员身份，不随这两个开关放开。
 
-**宿主 multipart 限制。** Spring Boot 2.3 默认的单文件 multipart 上限是 `1MB`，会早于 Starter 拒绝拦截默认 `5MB` 分片。宿主需要把单文件上限设为不小于 `file-center.upload.chunk-size`，并为普通表单请求预留总大小，例如：
+**宿主 multipart 限制。** Spring Boot 2.3 默认的单文件 multipart 上限是 `1MB`，会早于 Starter 拒绝拦截默认 `5MB` 分片。宿主需要把单文件上限设为不小于 `file-center.upload.chunk-size`，并让 `max-request-size` 至少容纳 `parts-per-request × chunk-size` 及表单开销，例如：
 
 ```properties
 spring.servlet.multipart.max-file-size=20MB
@@ -115,23 +132,48 @@ spring.servlet.multipart.max-request-size=100MB
 | `POST /upload` | 不超过分片阈值的普通表单上传，成功消息为“文件上传成功” |
 | `POST /uploads/init` | 初始化分片任务；同用户命中可复用时直接返回 `COMPLETED`，不暴露命中字段 |
 | `POST /uploads/{id}/parts/{number}` | 上传从 1 开始编号的分片，表单字段为 `file`，可附 `sha256` |
-| `GET /uploads/{id}` | 查询确认偏移、待校验状态或最终业务附件字段 |
-| `POST /uploads/{id}/complete` | 全部分片写入后进入 `VERIFYING`，后台逐片校验并生成 `fc_file` |
+| `POST /uploads/{id}/staged-parts/{number}` | 并行上传一个独立分片，表单字段为 `file`，可附 `sha256`；分片可乱序到达，响应包含 `uploadedParts`、`uploadedBytes` 和 `uploadMode` |
+| `POST /uploads/{id}/parts` | 兼容串行模式下批量提交连续分片，表单字段为 `startNumber` 和多个 `files`；每片独立事务，响应为最后一片完成后的任务状态 |
+| `GET /uploads/{id}` | 查询连续确认偏移、已保存片号、已保存字节数、待校验状态或最终业务附件字段 |
+| `POST /uploads/{id}/complete` | 所有分片到齐后进入 `VERIFYING`，后台逐片校验、按号合并并生成 `fc_file` |
 | `DELETE /uploads/{id}` | 取消任务并等待清理物理副本 |
-| `POST /access-ticket` | 按 `scene`、`businessId`、`problemId`、`fileUrl` 和 `purpose` 获取短期内容地址 |
+| `POST /access-ticket` | 传入 `scene`、`businessId`、`problemId`、`fileUrl` 和 `purpose`。单附件用 `purpose=download` 和 `mode=AUTO` 获取短期地址或后台任务。预览及旧版取票请求直接返回短期地址 |
 | `GET` 或 `HEAD /content/{token}` | 读取授权内容；支持 `Range`、`If-Range` 和 `ETag`，不暴露存储 Key |
 | `GET /{fileId}/preview`、`GET /{fileId}/download` | 直接鉴权读取新文件，支持范围请求 |
-| `POST /packages` | 按当前授权附件清单创建下载包 |
-| `GET /packages/{id}` | 查询打包进度和结果 |
-| `POST /packages/{id}/access-ticket` | 为已完成下载包取短期访问票据 |
+| `POST /packages` | 传入 `scene`、`businessId` 和可选的 `mode`，默认 `AUTO`，传 `ASYNC` 可直接加入后台队列 |
+| `GET /packages` | 查看本项目当前账号有权限的单文件和打包任务，支持 `page`（默认 1）、`size`（默认 20，最多 100）和 `status`，返回 `{total,page,size,items}` |
+| `GET /packages/{id}` | 查询下载任务进度和结果 |
+| `DELETE /packages/{id}` | 取消正在等待或运行的任务 |
+| `POST /packages/{id}/retry` | 按原问题和原附件引用重试单文件下载。重新打包用 `POST /packages` 获取业务最新清单 |
+| `POST /packages/{id}/access-ticket` | 为已完成任务取短期下载票据 |
+| `GET /packages/{id}/download` | 当前用户直接鉴权下载有效的原文件或 ZIP |
 
 管理接口位于 `/admin` 下，所有方法先校验管理员身份；读取文件内容仍检查 `fileCenter:download`。管理页不通过前端拼装 FastDFS Key 下载文件，而是先请求短期票据。
 
-## 播放与打包约束
+**上传并发。** Web 和 uni-app/Android SDK 对只有一片的新文件使用 `/parts/1`，服务端直接校验已写入的文件。多片文件在服务端返回的 `parallelUploadParts` 大于 `1` 时使用 `/staged-parts/{number}`，每片独立发起 HTTP 请求。默认同时上传 `3` 个文件，每个文件最多同时传 `3` 片。单页最多有 `9` 个在途分片请求，实际并发数还受浏览器和网关限制。
+
+每片写入独立存储对象，服务端允许乱序登记片号。`confirmedOffset` 表示从第 1 片开始连续到齐的字节数，`uploadedParts` 和 `uploadedBytes` 表示所有已保存的片号与字节数。断点续传会跳过已保存的片号。
+
+全部片号连续到齐后，客户端调用完成接口。后台任务逐片核对长度和 SHA-256，按片号合并到节点临时文件并计算整文件 SHA-256，再写入最终对象；发布事务同时校验任务状态和 SQL 租约，取消或失去租约的旧任务不会产生 `fc_file`。合并完成后会回收独立分片对象，去重产生的多余最终副本也会在终态清理。任务一旦写入 staged 分片，后续不能再切回串行接口，反向切换也会返回 HTTP `409`，避免混合写入不可恢复的乱序对象。
+
+新任务在 `max-concurrent-parts=1`、任务已处于 `SEQUENTIAL` 模式或旧服务未返回 `parallelUploadParts` 时，SDK 继续使用兼容流程：Web SDK 优先按 `batchUploadParts` 在单个请求中发送连续分片并由服务端顺序落盘，uni-app/Android SDK 使用单分片接口；更旧的服务仍会回退到单分片接口。已经存在 staged 分片的任务即使之后把并发数改成 `1`，也会继续以单路请求调用 staged 接口，避免与旧接口混用。升级时应先执行数据库脚本并更新全部后端节点，再发布新前端，避免前端从新节点读到并行配置后，请求被旧节点当作未知接口处理。后端兼容现有串行任务和旧客户端。
+
+合并分片及异步打包时，处理节点会在 `java.io.tmpdir` 创建完整的临时文件。部署时按每个节点同时处理的文件和 ZIP 大小预留磁盘空间。FastDFS 在清理前会同时保存独立分片与最终文件。存储适配器应为每次写入生成独立 Key。清理临时分片前会检查其他数据库引用。
+
+## 播放与下载
 
 视频播放使用浏览器原生 `<video>`、`Range` 和短期票据，服务端不转码。MP4 等浏览器支持的编码可以直接拖动播放；AVI、WMV、旧编码 FLV 等能否播放仍取决于终端解码能力，失败时页面提供原文件下载。移动端同样依赖系统播放器能力。
 
 新文件使用透明业务地址 `fc:<文件ID>`，不同文件即使名称相同也会分别保留。历史附件仍按问题、位置和名称去重，避免把旧逻辑已经存在的同名残片重新混入。打包对内嵌文件名做了路径字符清理，且旧文件也必须通过问题归属校验。
+
+开启异步下载后，`AUTO` 模式按大小分流。历史附件缺少大小时，每个请求共用 3 秒的存储查询预算，每个节点最多同时运行 4 个探测请求。达到阈值或暂时无法确认长度时，接口返回 `ASYNC / PENDING` 和 `notice`，剩余的长度校验交给后台完成。
+
+- 单文件小于阈值时直接返回短期地址。大文件创建 `kind=FILE` 任务，后台检查存储原件和长度，就绪后按原文件名和格式下载，支持 `Range`。任务进度表示服务端准备进度，实际传输由浏览器或移动端下载器负责。
+- 多文件按所有源文件的合计大小判断。小包返回 `kind=PACKAGE` 和 `STREAM / COMPLETED`，取票下载时流式生成 ZIP。大包或显式指定 `ASYNC` 时，后台生成 ZIP 并存入配置的存储服务。进度按已处理文件数计算。
+
+用 `taskId` 查询进度，个人列表按创建时间和任务 ID 倒序排列。`sourceBytes` 表示源文件总字节数，未知时为 `null`，后台完成后回填。`sizeBytes` 表示已就绪原文件或已存储 ZIP 的字节数，流式包和待处理任务为 0。列表、详情、取消、取票和直接下载均核对任务归属，并按任务类型检查 `DOWNLOAD` 或 `PACKAGE` 权限。取票和直接下载时还会核对原附件或逐项校验打包清单。
+
+后台任务从 `PENDING` 进入 `RUNNING`。遇到短暂存储或网络故障时，等待 15 秒后重试。达到最大执行次数仍未成功或发现附件缺失、长度变化等永久错误时转为 `FAILED`。用户取消后显示 `CANCELLED`。等待中、运行中或已完成任务超过有效期时显示 `EXPIRED`，已失败和已取消的任务保留原状态。后台任务从成功时重新计算有效期，过期后票据失效，清理任务仅回收生成的 ZIP 副本。
 
 ## 构建与验证
 
@@ -145,4 +187,4 @@ mvn -f audit-server/pom.xml -pl audit-manage-web-generic -am package -DskipTests
 
 PC 前端通过 `audit-ui/config/alias.config.js` 中 `@file-center/sdk-web` 指向同仓库相邻 SDK；发布到其他项目时使用 `file-center-sdk-web` 或 `file-center-sdk-uniapp` 包即可。Android 客户端保留 `audit-android/common/file-center` 副本，更新 SDK 后需从 `file-center-sdk-uniapp/src` 同步。
 
-本仓库包含 H2/MySQL 模式、真实 PostgreSQL 18 临时集群、FastDFS 客户端与内存连接、Spring MVC、SDK 和多文件并发/恢复/下载/视频范围读取的离线回归。FastDFS 客户端层测试覆盖 4 GiB 偏移、失败重试、尾部校验、短读和连接丢弃。真实 FastDFS 服务、目标数据库 Vastbase 和 Android 真机播放仍需在部署环境联调。
+本仓库包含 H2/MySQL 模式、PostgreSQL 18、FastDFS 客户端与内存连接、Spring MVC、SDK 和并行分片、断点续传、大小文件分流、视频范围读取等回归测试。Vastbase 已在会话临时表上验证重复升级、乱序分片和下载任务。真实 FastDFS 服务、反向代理并发连接限制和 Android 真机播放仍需在部署环境联调。

@@ -127,3 +127,30 @@ test('a completed task requires valid file metadata', async () => {
   const { client } = setup(() => ({ ...completed, file: null }));
   await assert.rejects(upload(client()), /上传结果缺少文件信息/);
 });
+
+test('package listing uses only the paging and status filters and forwards cancellation', async () => {
+  const controller = new AbortController();
+  const result = { page: 1, size: 10, total: 1, items: [{ taskId: 'archive', status: 'RUNNING' }] };
+  const { client, calls } = setup((path, { method, signal }) => {
+    assert.equal(method, 'GET');
+    if (!signal) return result;
+    assert.equal(signal, controller.signal);
+    return new Promise((resolve, reject) => {
+      signal.addEventListener('abort', () => reject(new Error('aborted')));
+    });
+  });
+  const sdk = client();
+  assert.deepEqual(await sdk.listPackages(), result);
+  const pending = sdk.listPackages({ page: 2, size: 20, status: 'RUNNING&other=1', owner: 'other' }, controller.signal);
+  controller.abort();
+  await assert.rejects(pending, /aborted/);
+  assert.deepEqual(calls, ['/packages?page=1&size=10&status=', '/packages?page=2&size=20&status=RUNNING%26other%3D1']);
+});
+
+test('a package list response is discarded when the signed-in account changes', async () => {
+  const { client } = setup(() => ({ items: [{ taskId: 'private' }] }));
+  const sdk = client();
+  const pending = sdk.listPackages({ status: 'EXPIRED' });
+  sdk.getUserId = () => 'another';
+  await assert.rejects(pending, /登录状态已变更/);
+});

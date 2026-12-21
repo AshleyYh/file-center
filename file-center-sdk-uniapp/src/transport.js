@@ -6,27 +6,39 @@ export function failure(message, status) {
 
 export function control() {
   let interrupted
-  let abort
+  const pending = new Set()
+  function abortPending(reason) {
+    for (const abort of pending) abort(reason)
+    pending.clear()
+  }
   return {
+    abortPending,
     stop(paused) {
       if (interrupted) return
       interrupted = new Error(paused ? '已暂停上传' : '已取消')
       interrupted.cancelled = true
       interrupted.paused = paused
-      if (abort) abort()
+      abortPending(interrupted)
     },
     check() {
       if (interrupted) throw interrupted
     },
     run(start) {
       this.check()
+      let abort
       return new Promise((resolve, reject) => {
         const cancel = start(resolve, reject)
-        abort = () => {
-          reject(interrupted)
-          if (cancel) cancel()
+        abort = reason => {
+          reject(reason)
+          try {
+            if (cancel) cancel()
+          } catch (error) {
+            // An already closed native request cannot block cancellation of its peers.
+          }
         }
-      }).finally(() => { abort = null })
+        if (interrupted) abort(interrupted)
+        else pending.add(abort)
+      }).finally(() => pending.delete(abort))
     },
     wait(ms) {
       return this.run(resolve => {
@@ -59,7 +71,7 @@ export function transport(runtime, baseURL, getToken, getUserId) {
   const owner = getUserId()
   return (task, path, method = 'GET', data, filePath, progress) => {
     const token = getToken()
-    if (!token || (owner && getUserId() !== owner)) throw failure('请重新登录后重试', 401)
+    if (!token || getUserId() !== owner) throw failure('请重新登录后重试', 401)
     return task.run((resolve, reject) => {
       const options = {
         url: baseURL + path,
@@ -79,7 +91,7 @@ export function transport(runtime, baseURL, getToken, getUserId) {
       return () => { if (request && request.abort) request.abort() }
     }).then(response => {
       task.check()
-      if (owner && getUserId() !== owner) throw failure('登录状态已变更，请重新登录', 401)
+      if (getUserId() !== owner) throw failure('登录状态已变更，请重新登录', 401)
       return parse(response)
     })
   }
@@ -101,11 +113,37 @@ export async function retry(task, attempts, run) {
   }
 }
 
+async function preparedFileTicket(request, task, initial, onStage) {
+  const { taskId } = initial
+  if (typeof taskId !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(taskId)) throw new Error('下载任务编号无效')
+  const path = '/packages/' + taskId
+  const deadline = Date.now() + 30 * 60 * 1000
+  let state = initial
+  while (state && state.kind === 'FILE' && state.mode === 'ASYNC' && state.taskId === taskId) {
+    if (state.expired || state.status === 'EXPIRED') throw failure('下载任务已过期，请重新下载', 410)
+    if (state.status === 'COMPLETED') return request(task, path + '/access-ticket', 'POST')
+    if (state.status === 'CANCELLED') throw new Error('下载任务已取消')
+    if (state.status === 'FAILED') throw new Error(state.error || '文件准备失败，请重新下载')
+    if (state.status !== 'PENDING' && state.status !== 'RUNNING') break
+    if (Date.now() >= deadline) throw new Error('文件准备时间较长，请在电脑端「我的下载任务」查看')
+    if (state === initial && onStage) onStage('preparing', state.notice)
+    await task.wait(2000)
+    state = await retry(task, 3, () => request(task, path))
+  }
+  throw new Error('下载任务信息无效')
+}
+
 // Tickets contain the authority for this one resource. Media and download
 // URLs never carry the application's bearer token.
-export async function ticket(request, task, baseURL, context, purpose) {
+export async function ticket(request, task, baseURL, context, purpose, onStage) {
   const { scene, businessId, problemId, fileUrl } = context
-  const result = await request(task, '/access-ticket', 'POST', { scene, businessId, problemId, fileUrl, purpose })
+  const body = { scene, businessId, problemId, fileUrl, purpose }
+  if (purpose === 'download') body.mode = 'AUTO'
+  let result = await request(task, '/access-ticket', 'POST', body)
+  task.check()
+  if (purpose === 'download' && result && result.mode === 'ASYNC') {
+    result = await preparedFileTicket(request, task, result, onStage)
+  }
   task.check()
   if (!result || !/^\/content\/[a-zA-Z0-9_-]+$/.test(result.path)) {
     throw new Error('文件访问地址无效')
@@ -115,6 +153,7 @@ export async function ticket(request, task, baseURL, context, purpose) {
 
 export function downloadFile(runtime, task, url, name, progress) {
   if (typeof document !== 'undefined' && typeof plus === 'undefined') {
+    task.check()
     const link = document.createElement('a')
     link.href = url
     link.download = name

@@ -9,6 +9,7 @@ import org.springframework.web.multipart.MultipartFile;
 import javax.servlet.http.HttpServletRequest;
 import javax.servlet.http.HttpServletResponse;
 import java.io.IOException;
+import java.util.List;
 import java.util.Map;
 
 import static com.filecenter.spring.UploadRequest.required;
@@ -76,6 +77,20 @@ public class FileCenterController {
         return uploadResult(center.uploads.part(id, number, file, sha256));
     }
 
+    @PostMapping("/uploads/{id}/staged-parts/{number}")
+    public ApiResponse stagedPart(@PathVariable("id") String id, @PathVariable("number") int number,
+                                  @RequestParam("file") MultipartFile file,
+                                  @RequestParam(value = "sha256", required = false) String sha256) {
+        return uploadResult(center.uploads.stagedPart(id, number, file, sha256));
+    }
+
+    @PostMapping("/uploads/{id}/parts")
+    public ApiResponse parts(@PathVariable("id") String id,
+                             @RequestParam("startNumber") int startNumber,
+                             @RequestParam("files") List<MultipartFile> files) {
+        return uploadResult(center.uploads.parts(id, startNumber, files));
+    }
+
     @PostMapping("/uploads/{id}/complete")
     public ApiResponse complete(@PathVariable("id") String id) {
         return uploadResult(center.uploads.complete(id));
@@ -94,9 +109,14 @@ public class FileCenterController {
 
     @PostMapping("/access-ticket")
     public ApiResponse ticket(@RequestBody Map<String, String> body) {
-        String problem = body.get("problemId");
-        return ApiResponse.ok(center.content.ticket(required(body.get("scene"), 48), required(body.get("businessId"), 96),
-                problem == null ? "" : problem, required(body.get("fileUrl"), 512), body.get("purpose")));
+        String scene = required(body.get("scene"), 48);
+        String business = required(body.get("businessId"), 96);
+        String problem = body.get("problemId") == null ? "" : body.get("problemId");
+        String reference = required(body.get("fileUrl"), 512);
+        if ("download".equals(body.get("purpose")) && "AUTO".equals(body.get("mode"))) {
+            return ApiResponse.ok(center.packages.downloadFile(scene, business, problem, reference));
+        }
+        return ApiResponse.ok(center.content.ticket(scene, business, problem, reference, body.get("purpose")));
     }
 
     @GetMapping("/content/{token}")
@@ -116,7 +136,15 @@ public class FileCenterController {
 
     @PostMapping("/packages")
     public ApiResponse createPackage(@RequestBody Map<String, String> body) {
-        return ApiResponse.ok(center.packages.create(required(body.get("scene"), 48), required(body.get("businessId"), 96)));
+        return ApiResponse.ok(center.packages.create(required(body.get("scene"), 48),
+                required(body.get("businessId"), 96), body.get("mode")));
+    }
+
+    @GetMapping("/packages")
+    public ApiResponse packages(@RequestParam(value = "page", defaultValue = "1") int page,
+                                @RequestParam(value = "size", defaultValue = "20") int size,
+                                @RequestParam(value = "status", defaultValue = "") String status) {
+        return ApiResponse.ok(center.packages.list(page, size, status));
     }
 
     @GetMapping("/packages/{id}")
@@ -133,6 +161,11 @@ public class FileCenterController {
     @PostMapping("/packages/{id}/access-ticket")
     public ApiResponse packageTicket(@PathVariable("id") String id) {
         return ApiResponse.ok(center.packages.ticket(id));
+    }
+
+    @PostMapping("/packages/{id}/retry")
+    public ApiResponse retryDownload(@PathVariable("id") String id) {
+        return ApiResponse.ok(center.packages.retryFile(id));
     }
 
     @GetMapping("/packages/{id}/download")

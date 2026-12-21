@@ -12,7 +12,7 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 
 /** Host entry points. Attachments are synchronized in the transaction that persists the form. */
-public final class FileCenter {
+public final class FileCenter implements AutoCloseable {
     final FileAccess access;
     final UploadService uploads;
     final ContentService content;
@@ -29,6 +29,10 @@ public final class FileCenter {
 
     public String project() {
         return access.db.project;
+    }
+
+    @Override public void close() {
+        packages.close();
     }
 
     public void syncAttachments(String scene, String businessId, String problemId,
@@ -54,11 +58,16 @@ public final class FileCenter {
         result.put("chunkSize", settings.chunkSize);
         result.put("maxFileSize", settings.chunked ? settings.maxSize : Math.min(settings.maxSize, settings.threshold));
         result.put("maxConcurrentFiles", settings.concurrency);
+        result.put("batchUploadParts", settings.partsPerRequest);
+        result.put("parallelUploadParts", settings.parallelParts);
         result.put("maxRetries", settings.retries);
         result.put("instantUploadEnabled", settings.instant != FileCenterSettings.Scope.OFF);
         result.put("chunkThreshold", settings.threshold);
         result.put("extensions", settings.extensions);
         result.put("resumeEnabled", settings.resume);
+        result.put("asyncZipEnabled", settings.asyncZip);
+        result.put("asyncZipThreshold", settings.zipThreshold);
+        result.put("packageMaxAttempts", settings.packageMaxAttempts);
         return result;
     }
 
@@ -76,7 +85,6 @@ public final class FileCenter {
         result.put("storageProvider", settings.defaultProvider);
         result.put("unboundHours", settings.unboundTtl.toHours());
         result.put("trashDays", settings.trashTtl.toDays());
-        result.put("asyncZipThreshold", settings.zipThreshold);
         result.put("instantScope", settings.instant.name());
         result.put("deduplicationScope", settings.dedup.name());
         return result;

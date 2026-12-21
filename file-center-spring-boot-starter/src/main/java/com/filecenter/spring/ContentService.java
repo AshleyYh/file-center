@@ -121,6 +121,9 @@ final class ContentService {
         if (length <= 0) {
             throw new ApiException(404, "文件内容为空");
         }
+        if (file.size >= 0 && file.size != length) {
+            throw new ApiException(409, "附件长度已变化，请重新下载");
+        }
         String etag = "\"" + sha256(file.provider + ":" + file.key + ":" + length) + "\"";
         String ifRange = request.getHeader("If-Range");
         boolean range = access.settings.range && (ifRange == null || etag.equals(ifRange));
@@ -138,8 +141,7 @@ final class ContentService {
         boolean inline = action == Action.PREVIEW && mime != null;
         response.setStatus(part.partial ? 206 : 200);
         response.setContentType(inline ? mime : "application/octet-stream");
-        response.setHeader("Content-Disposition", (inline ? "inline" : "attachment") + "; filename*=UTF-8''" +
-                URLEncoder.encode(name, "UTF-8").replace("+", "%20"));
+        setDisposition(response, name, inline);
         response.setHeader("X-Content-Type-Options", "nosniff");
         response.setHeader("Cache-Control", "private, no-store");
         response.setHeader("ETag", etag);
@@ -153,6 +155,11 @@ final class ContentService {
             provider.readTo(file.key, part.start, part.length(), out);
             out.flush();
         }
+    }
+
+    static void setDisposition(HttpServletResponse response, String name, boolean inline) throws IOException {
+        response.setHeader("Content-Disposition", (inline ? "inline" : "attachment") + "; filename*=UTF-8''" +
+                URLEncoder.encode(name, "UTF-8").replace("+", "%20"));
     }
 
     private static String mediaType(String extension) {

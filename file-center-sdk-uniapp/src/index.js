@@ -1,9 +1,9 @@
-import { control, downloadFile, retry, ticket, transport } from './transport.js'
+import { control, downloadFile, failure, retry, ticket, transport } from './transport.js'
 import { openSource } from './source.js'
 import { reservations, uploadParts } from './upload.js'
 
-// Share one client across a page's file pickers. Only different files run in
-// parallel. Within a task the server's confirmed offset is authoritative.
+// One client shares the file queue across pickers. Each file has a separate
+// request limit negotiated with the server for staged uploads.
 export function createFileCenter({ baseURL, getToken, getUserId, runtime = uni, source = openSource, concurrency = 3 }) {
   baseURL = baseURL.replace(/\/+$/, '')
   const reserve = reservations(runtime, baseURL)
@@ -50,6 +50,7 @@ export function createFileCenter({ baseURL, getToken, getUserId, runtime = uni, 
     let previous
     let uploadId
     let current
+    let last = -1
     let completed = false
     let removed = false
     let paused = false
@@ -75,7 +76,6 @@ export function createFileCenter({ baseURL, getToken, getUserId, runtime = uni, 
     }
 
     async function transfer(task) {
-      let last = -1
       function report(percent, stage) {
         if (removed || paused || !onProgress || task !== current) return
         const value = Math.floor(percent)
@@ -88,6 +88,8 @@ export function createFileCenter({ baseURL, getToken, getUserId, runtime = uni, 
       const settings = await config(request)
       task.check()
       const retries = Math.max(0, Number(settings.maxRetries) || 0)
+      const requestedParts = Number(settings.parallelUploadParts)
+      const parallel = Number.isSafeInteger(requestedParts) && requestedParts > 1 ? Math.min(50, requestedParts) : 1
       const file = await source(options, runtime)
       const size = file.size
       if (!Number.isSafeInteger(size) || size <= 0) throw new Error('文件为空或无法读取')
@@ -114,7 +116,7 @@ export function createFileCenter({ baseURL, getToken, getUserId, runtime = uni, 
           task.check()
           if (!initial || !initial.uploadId) throw new Error('无法创建上传任务')
           uploadId = initial.uploadId
-          const result = await uploadParts({ task, request, source: file, initial, retries, report })
+          const result = await uploadParts({ task, request, source: file, initial, retries, parallel, report })
           task.check()
           completed = true
           release(true)
@@ -177,14 +179,33 @@ export function createFileCenter({ baseURL, getToken, getUserId, runtime = uni, 
     return ticket(requestForUser(), control(), baseURL, context, 'preview')
   }
 
-  function download(context, onProgress = () => {}) {
+  function download(context, onProgress = () => {}, onStage = () => {}) {
     const task = control()
+    const owner = getUserId()
     const request = requestForUser()
-    const run = async () => {
-      const result = await ticket(request, task, baseURL, context, 'download')
-      return downloadFile(runtime, task, result.url, context.fileName || 'attachment', onProgress)
+    let active = true
+    const cancel = () => {
+      active = false
+      task.stop(false)
     }
-    return { promise: run(), cancel: () => task.stop(false) }
+    const checkSession = () => {
+      task.check()
+      if (owner !== getUserId() || !getToken()) throw failure('登录状态已变更，请重新登录', 401)
+    }
+    const progress = percent => {
+      if (!active) return
+      if (owner !== getUserId()) return cancel()
+      onProgress(percent)
+    }
+    const run = async () => {
+      const result = await ticket(request, task, baseURL, context, 'download', onStage)
+      checkSession()
+      onStage('downloading')
+      const path = await downloadFile(runtime, task, result.url, context.fileName || 'attachment', progress)
+      checkSession()
+      return path
+    }
+    return { promise: run().finally(() => { active = false }), cancel }
   }
 
   return { upload, preview, download }

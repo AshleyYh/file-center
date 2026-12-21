@@ -5,5 +5,5 @@
   "main": "./src/index.js",
   "files": ["src"],
   "sideEffects": false,
-  "scripts": { "test": "node --test test/upload.test.mjs" }
+  "scripts": { "test": "node --test test/*.test.mjs" }
 }

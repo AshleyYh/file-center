@@ -20,15 +20,27 @@ import static org.junit.Assert.assertEquals;
 final class MemoryStorage implements StorageProvider {
     final Map<String, byte[]> bytes = new ConcurrentHashMap<>();
     final AtomicInteger writes = new AtomicInteger();
+    final AtomicInteger sizeQueries = new AtomicInteger();
     long lastOffset;
     long lastLength;
     volatile int readFailures;
+    volatile int sizeFailures;
+    volatile Runnable beforeSize;
+    volatile Runnable afterZipPut;
+    volatile Runnable afterPut;
     volatile boolean fixedKey;
 
     @Override public String id() { return "memory"; }
     @Override public String type() { return "test"; }
     @Override public Map<String, Object> status() { return Collections.singletonMap("available", true); }
     @Override public long size(String key) {
+        sizeQueries.incrementAndGet();
+        Runnable hook = beforeSize;
+        if (hook != null) hook.run();
+        if (sizeFailures > 0) {
+            sizeFailures--;
+            throw new ApiException(503, "存储暂时不可用");
+        }
         byte[] data = bytes.get(key);
         if (data == null) {
             throw new ApiException(404, "文件不存在");
@@ -42,6 +54,12 @@ final class MemoryStorage implements StorageProvider {
         String key = fixedKey ? "fixed-key" : FileSupport.id();
         bytes.put(key, new byte[0]);
         write(key, 0, input, size);
+        if (afterPut != null) {
+            afterPut.run();
+        }
+        if ("zip".equals(extension) && afterZipPut != null) {
+            afterZipPut.run();
+        }
         return key;
     }
 

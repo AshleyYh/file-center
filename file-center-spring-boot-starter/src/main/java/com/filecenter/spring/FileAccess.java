@@ -50,9 +50,13 @@ final class FileAccess {
     }
 
     void check(String user, Action action, String scene, String business, String problem) {
-        if (settings.permissions && !policy.allowed(user, action, scene, business, problem)) {
+        if (!allows(user, action, scene, business, problem)) {
             throw new ApiException(403, "没有该业务附件的操作权限");
         }
+    }
+
+    boolean allows(String user, Action action, String scene, String business, String problem) {
+        return !settings.permissions || policy.allowed(user, action, scene, business, problem);
     }
 
     void requireOwner(Map<String, Object> row, String actor) {
@@ -94,6 +98,7 @@ final class FileAccess {
             throw new ApiException(410, "文件已删除");
         }
         Map<String, Object> object = db.row("fc_file_object", text(file, "object_id"), false);
-        return new StoredFile(text(object, "provider"), text(object, "storage_key"), text(file, "file_name"));
+        return new StoredFile(text(object, "provider"), text(object, "storage_key"), text(file, "file_name"),
+                FileStore.number(file, "size_bytes"));
     }
 }

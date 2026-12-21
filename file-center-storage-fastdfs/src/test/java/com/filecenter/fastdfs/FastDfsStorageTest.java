@@ -9,6 +9,7 @@ import com.github.tobato.fastdfs.domain.fdfs.FileInfo;
 import com.github.tobato.fastdfs.domain.fdfs.StorageNode;
 import com.github.tobato.fastdfs.domain.fdfs.StorageNodeInfo;
 import com.github.tobato.fastdfs.domain.fdfs.StorePath;
+import com.github.tobato.fastdfs.domain.proto.ErrorCodeConstants;
 import com.github.tobato.fastdfs.domain.proto.ProtoHead;
 import com.github.tobato.fastdfs.domain.proto.mapper.FdfsParamMapper;
 import com.github.tobato.fastdfs.exception.FdfsIOException;
@@ -192,6 +193,20 @@ public class FastDfsStorageTest {
                 () -> storage.readTo(KEY, 1, -1, new ByteArrayOutputStream())).getStatus());
         assertEquals(404, assertThrows(ApiException.class, () -> storage.size("group2/" + PATH)).getStatus());
         assertEquals(0, pool.getBorrowedCount());
+    }
+
+    @Test
+    public void identifiesTemporaryServiceErrorsDuringSizingReadingAndPackageUpload() {
+        byte[] busy = new ProtoHead(0, FDFS_PROTO_CMD_RESP, ErrorCodeConstants.ERR_NO_EBUSY).toByte();
+        responses.add(new ByteArrayInputStream(busy));
+        responses.add(new ByteArrayInputStream(busy));
+        responses.add(new ByteArrayInputStream(busy));
+        assertEquals(503, assertThrows(ApiException.class, () -> storage.size(KEY)).getStatus());
+        assertEquals(503, assertThrows(ApiException.class,
+                () -> storage.readTo(KEY, 0, PART.length, new ByteArrayOutputStream())).getStatus());
+        assertEquals(503, assertThrows(ApiException.class,
+                () -> storage.put(new ByteArrayInputStream(PART), PART.length, "zip")).getStatus());
+        assertEquals(3, pool.getDestroyedCount());
     }
 
     @Test

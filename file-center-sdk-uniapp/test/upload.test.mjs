@@ -43,6 +43,18 @@ test('incremental digest agrees with SHA-256 across block and padding boundaries
   }
 })
 
+test('a single part is verified in place when parallel uploads are enabled', async () => {
+  const initial = { ...state, chunkSize: file.size, uploadMode: 'AUTO' }
+  const { client, calls } = harness(({ path, ok }) => {
+    if (path === '/uploads/init') return ok(initial)
+    if (path === '/uploads/test/parts/1') return ok({ ...initial, uploadMode: 'SEQUENTIAL', confirmedOffset: file.size })
+    if (path === '/uploads/test/complete') return ok({ ...completed, chunkSize: file.size })
+    throw new Error('unexpected ' + path)
+  }, { parallelUploadParts: 3, chunkSize: file.size })
+  assert.deepEqual(await client().upload(options).promise, file)
+  assert.deepEqual(calls.filter(call => call.filePath).map(call => call.path), ['/uploads/test/parts/1'])
+})
+
 test('a lost part response and a lost completion response recover from server state', async () => {
   let offset = 0
   const { client, calls, storage } = harness(({ path, options, ok, fail }) => {

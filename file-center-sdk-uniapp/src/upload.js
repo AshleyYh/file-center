@@ -61,7 +61,122 @@ function validOffset(state, size) {
   return offset
 }
 
-export async function uploadParts({ task, request, source, initial, retries, report }) {
+async function uploadStaged({ task, request, source, path, state, retries, parallel, report, status }) {
+  const size = source.size
+  const chunk = Number(state.chunkSize)
+  const count = Math.ceil(size / chunk)
+  const length = number => Math.min(chunk, size - (number - 1) * chunk)
+  const completed = new Set()
+  const active = new Map()
+  let completedBytes = 0
+  let prefix = 0
+  let next = 1
+  let current = state
+  let stopped = false
+  let failure
+
+  function confirm(number) {
+    if (!Number.isSafeInteger(number) || number < 1 || number > count || completed.has(number)) return
+    completed.add(number)
+    completedBytes += length(number)
+  }
+
+  function progress() {
+    let sent = completedBytes
+    for (const [number, bytes] of active) {
+      if (!completed.has(number)) sent += bytes
+    }
+    report(10 + 88 * Math.min(sent, size) / size, 'uploading')
+  }
+
+  // Responses may arrive out of order. Only the contiguous prefix permits
+  // completion, but any individually confirmed part can be skipped on resume.
+  function merge(updated) {
+    if (!updated || updated.uploadId !== state.uploadId) throw new Error('上传任务信息不一致')
+    if (updated.status !== 'UPLOADING' || updated.uploadMode === 'SEQUENTIAL') {
+      current = updated
+      stopped = true
+      task.abortPending(new Error('已停止分片上传'))
+      return
+    }
+    if (Number(updated.chunkSize) !== chunk) throw new Error('分片大小已变更，请重试')
+    const offset = validOffset(updated, size)
+    if (offset >= Number(current.confirmedOffset)) current = updated
+    let covered = offset
+    if (Array.isArray(updated.uploadedParts)) {
+      for (const number of updated.uploadedParts) confirm(Number(number))
+    } else {
+      const bytes = Number(updated.uploadedBytes)
+      if (Number.isSafeInteger(bytes) && bytes <= size) covered = Math.max(covered, bytes)
+    }
+    while (prefix < count && Math.min((prefix + 1) * chunk, size) <= covered) confirm(++prefix)
+    progress()
+  }
+
+  async function send(number, part) {
+    const update = percent => {
+      if (stopped || !active.has(number) || completed.has(number)) return
+      const bytes = length(number) * Math.min(100, Number(percent) || 0) / 100
+      active.set(number, Math.max(active.get(number), bytes))
+      progress()
+    }
+    active.set(number, 0)
+    for (let attempt = 0; !stopped && !completed.has(number); attempt++) {
+      let result
+      try {
+        result = await request(task, path + '/staged-parts/' + number, 'POST', null, part.filePath, update)
+      } catch (error) {
+        if (stopped) return
+        if (error.status !== 409 && !temporary(error)) throw error
+        const snapshot = await status()
+        if (stopped) return
+        merge(snapshot)
+        if (stopped || completed.has(number)) return
+        if (attempt >= retries) throw error
+        await task.wait(Math.min(3000, 500 * (attempt + 1)))
+        continue
+      }
+      if (stopped) return
+      confirm(number)
+      merge(result)
+    }
+  }
+
+  async function worker() {
+    try {
+      while (!stopped && next <= count) {
+        task.check()
+        const number = next++
+        if (completed.has(number)) continue
+        const start = (number - 1) * chunk
+        const part = await source.part(start, start + length(number))
+        try {
+          await send(number, part)
+        } finally {
+          active.delete(number)
+          part.release()
+        }
+      }
+    } catch (error) {
+      if (stopped) return
+      stopped = true
+      failure = error
+      task.abortPending(new Error('已停止分片上传'))
+    }
+  }
+
+  merge(state)
+  await Promise.all(Array.from({ length: Math.min(parallel, count) }, worker))
+  task.check()
+  if (failure) throw failure
+  if (!stopped && Number(current.confirmedOffset) < size) {
+    merge(await status())
+    if (!stopped && Number(current.confirmedOffset) < size) throw new Error('分片未确认，请重试')
+  }
+  return current
+}
+
+export async function uploadParts({ task, request, source, initial, retries, parallel = 1, report }) {
   const path = '/uploads/' + encodeURIComponent(initial.uploadId)
   const status = () => retry(task, retries, () => request(task, path))
   const total = source.size
@@ -95,6 +210,11 @@ export async function uploadParts({ task, request, source, initial, retries, rep
     }
     if (state.status !== 'UPLOADING') break
     const offset = validOffset(state, total)
+    const parallelFile = state.uploadMode !== 'SEQUENTIAL' && parallel > 1 && total > Number(state.chunkSize)
+    if (offset < total && (state.uploadMode === 'STAGED' || parallelFile)) {
+      state = await uploadStaged({ task, request, source, path, state, retries, parallel, report, status })
+      continue
+    }
     const end = Math.min(offset + Number(state.chunkSize), total)
     const progress = percent => report(10 + 88 * (offset + percent * (end - offset) / 100) / total, 'uploading')
     progress(0)

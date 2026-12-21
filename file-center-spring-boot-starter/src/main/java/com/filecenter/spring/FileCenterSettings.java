@@ -24,7 +24,7 @@ public final class FileCenterSettings {
     final Map<String, Map<String, String>> providers;
     final Set<String> extensions;
     final long maxSize, chunkSize, threshold, zipThreshold;
-    final int concurrency, retries;
+    final int concurrency, retries, packageMaxAttempts, partsPerRequest, parallelParts;
     final boolean auth, permissions, tickets, chunked, resume, range, asyncZip, cleanup, logging;
     final Scope instant, dedup;
     final Duration uploadTtl, ticketTtl, packageTtl, unboundTtl, trashTtl, historyTtl;
@@ -44,6 +44,8 @@ public final class FileCenterSettings {
         threshold = bytes("upload.chunk-threshold", "5MB");
         concurrency = Integer.parseInt(get("upload.max-concurrent-files", "3"));
         retries = Integer.parseInt(get("upload.max-retries", "3"));
+        partsPerRequest = Integer.parseInt(get("upload.parts-per-request", "3"));
+        parallelParts = Integer.parseInt(get("upload.max-concurrent-parts", "3"));
         auth = enabled("auth.enabled");
         permissions = auth && enabled("auth.permission-enabled");
         tickets = enabled("auth.signed-url-enabled");
@@ -52,6 +54,7 @@ public final class FileCenterSettings {
         range = enabled("download.range-enabled");
         asyncZip = enabled("download.async-zip-enabled");
         zipThreshold = bytes("download.async-zip-threshold", "500MB");
+        packageMaxAttempts = Integer.parseInt(get("download.package-max-attempts", "3"));
         cleanup = enabled("cleanup.enabled");
         logging = enabled("admin.operation-log-enabled");
         instant = auth && enabled("instant-upload.enabled") ? scope("instant-upload.scope", "USER") : Scope.OFF;
@@ -63,7 +66,8 @@ public final class FileCenterSettings {
         trashTtl = ttl("cleanup.recycle-bin-expire", "30d");
         historyTtl = ttl("cleanup.history-expire", "90d");
         if (!project.matches("[a-zA-Z0-9_-]{1,48}") || maxSize < 1 || chunkSize < 1 || threshold < 1
-                || maxSize / chunkSize >= Integer.MAX_VALUE || concurrency < 1 || retries < 0 || zipThreshold < 1
+                || maxSize / chunkSize >= Integer.MAX_VALUE || concurrency < 1 || retries < 0 || zipThreshold < 1 || packageMaxAttempts < 1
+                || partsPerRequest < 1 || partsPerRequest > 50 || parallelParts < 1 || parallelParts > 50
                 || dedup == Scope.AUTHORIZED || !"SHA256".equalsIgnoreCase(get("deduplication.algorithm", "SHA256"))) {
             throw new IllegalArgumentException("Invalid file-center configuration");
         }

@@ -4,8 +4,10 @@ import com.filecenter.core.ApiException;
 import com.filecenter.core.StorageProvider;
 import com.github.tobato.fastdfs.domain.fdfs.GroupState;
 import com.github.tobato.fastdfs.domain.fdfs.StorePath;
+import com.github.tobato.fastdfs.domain.proto.ErrorCodeConstants;
 import com.github.tobato.fastdfs.domain.proto.storage.FdfsInputStream;
 import com.github.tobato.fastdfs.exception.FdfsServerException;
+import com.github.tobato.fastdfs.exception.FdfsUnavailableException;
 import com.github.tobato.fastdfs.service.AppendFileStorageClient;
 import com.github.tobato.fastdfs.service.TrackerClient;
 
@@ -15,6 +17,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.function.Supplier;
 
 public final class FastDfsStorage implements StorageProvider {
     private final String id;
@@ -67,7 +70,7 @@ public final class FastDfsStorage implements StorageProvider {
 
     @Override
     public String put(InputStream input, long size, String extension) {
-        return key(client.uploadFile(group, input, size, extension));
+        return key(storageCall(() -> client.uploadFile(group, input, size, extension)));
     }
 
     @Override
@@ -100,13 +103,26 @@ public final class FastDfsStorage implements StorageProvider {
     }
 
     private long fileSize(String path) {
+        return storageCall(() -> client.queryFileInfo(group, path)).getFileSize();
+    }
+
+    // Preserve the distinction between missing content and temporary storage failures for package jobs.
+    private static <T> T storageCall(Supplier<T> operation) {
         try {
-            return client.queryFileInfo(group, path).getFileSize();
+            return operation.get();
+        } catch (FdfsUnavailableException unavailable) {
+            throw new ApiException(503, "文件存储暂时不可用");
         } catch (FdfsServerException e) {
-            if (e.getErrorCode() == 2) {
-                throw new ApiException(404, "文件不存在");
+            switch (e.getErrorCode()) {
+                case ErrorCodeConstants.ERR_NO_ENOENT:
+                    throw new ApiException(404, "文件不存在");
+                case ErrorCodeConstants.ERR_NO_EBUSY:
+                case ErrorCodeConstants.ERR_NO_EIO:
+                case ErrorCodeConstants.ERR_NO_CONNREFUSED:
+                    throw new ApiException(503, "文件存储暂时不可用");
+                default:
+                    throw e;
             }
-            throw e;
         }
     }
 
@@ -119,7 +135,7 @@ public final class FastDfsStorage implements StorageProvider {
             return;
         }
         // FastDFS returns its socket to the pool as soon as this callback exits.
-        client.downloadFile(group, path(key), offset, length, input -> {
+        storageCall(() -> client.downloadFile(group, path(key), offset, length, input -> {
             long remaining = length;
             byte[] buffer = new byte[64 * 1024];
             while (remaining > 0) {
@@ -134,7 +150,7 @@ public final class FastDfsStorage implements StorageProvider {
                 throw new IOException("FastDFS 响应长度超出请求范围");
             }
             return null;
-        });
+        }));
     }
 
     @Override

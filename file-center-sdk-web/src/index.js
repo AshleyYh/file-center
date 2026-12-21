@@ -23,7 +23,7 @@ export class FileCenter {
     const data = await this.transport({
       url: this.baseUrl + path, method, token, body, signal, onProgress
     });
-    if (owner && owner !== this.getUserId()) throw new Error('登录状态已变更');
+    if (owner && (owner !== this.getUserId() || !this.getToken())) throw new Error('登录状态已变更');
     return data;
   }
 
@@ -62,16 +62,35 @@ export class FileCenter {
     }
   }
 
-  async ticket(path, body, signal) {
-    const { path: contentPath, expiresIn } = await this.send(path, {
+  async ticket(path, body, signal, allowTask = false) {
+    if (signal && signal.aborted) throw new Error('请求已中止');
+    const result = await this.send(path, {
       method: 'POST', body, signal, owner: this.getUserId()
     });
-    if (!/^\/content\/[a-z0-9_-]+$/i.test(contentPath)) throw new Error('文件访问链接无效');
-    return { url: this.baseUrl + contentPath, expiresIn };
+    if (signal && signal.aborted) throw new Error('请求已中止');
+    if (allowTask && result && result.kind === 'FILE') {
+      if (result.mode !== 'ASYNC' || !result.taskId || result.expired ||
+          !['PENDING', 'RUNNING', 'COMPLETED'].includes(result.status)) {
+        throw new Error(result.error || '下载任务信息无效');
+      }
+      return { task: result };
+    }
+    if (!result || typeof result.path !== 'string' || !/^\/content\/[a-z0-9_-]+$/i.test(result.path)) {
+      throw new Error('文件访问链接无效');
+    }
+    return { url: this.baseUrl + result.path, expiresIn: result.expiresIn };
   }
 
   access(context, fileUrl, purpose, signal) {
     return this.ticket('/access-ticket', { ...context, fileUrl, purpose }, signal);
+  }
+
+  download(context, fileUrl, signal) {
+    return this.ticket('/access-ticket', { ...context, fileUrl, purpose: 'download', mode: 'AUTO' }, signal, true);
+  }
+
+  retryDownload(id, signal) {
+    return this.ticket('/packages/' + encodeURIComponent(id) + '/retry', null, signal, true);
   }
 
   createPackage(context, signal) {
@@ -80,12 +99,17 @@ export class FileCenter {
     });
   }
 
-  packageStatus(id, signal) {
-    return this.send('/packages/' + encodeURIComponent(id), { signal });
+  listPackages({ page = 1, size = 10, status = '' } = {}, signal) {
+    const query = new URLSearchParams({ page, size, status });
+    return this.send('/packages?' + query, { signal, owner: this.getUserId() });
   }
 
-  cancelPackage(id) {
-    return this.send('/packages/' + encodeURIComponent(id), { method: 'DELETE' });
+  packageStatus(id, signal) {
+    return this.send('/packages/' + encodeURIComponent(id), { signal, owner: this.getUserId() });
+  }
+
+  cancelPackage(id, signal) {
+    return this.send('/packages/' + encodeURIComponent(id), { method: 'DELETE', signal, owner: this.getUserId() });
   }
 
   packageTicket(id, signal) {
