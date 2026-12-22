@@ -80,7 +80,7 @@ public final class FastDfsStorage implements StorageProvider {
 
     @Override
     public String begin(InputStream input, long size, String extension) {
-        return key(client.uploadAppenderFile(group, input, size, extension));
+        return key(storageCall(() -> client.uploadAppenderFile(group, input, size, extension)));
     }
 
     @Override
@@ -100,7 +100,10 @@ public final class FastDfsStorage implements StorageProvider {
         }
         // A retry can overwrite a partial or unacknowledged chunk in place. In client 1.26.6
         // a nonzero truncate incorrectly adds the retained bytes to the request length.
-        client.modifyFile(group, path, part, size, offset);
+        storageCall(() -> {
+            client.modifyFile(group, path, part, size, offset);
+            return null;
+        });
         if (fileSize(path) != end) {
             throw new ApiException(503, "存储分片长度异常，请稍后重试");
         }

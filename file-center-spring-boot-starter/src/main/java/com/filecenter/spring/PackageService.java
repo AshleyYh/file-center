@@ -10,14 +10,12 @@ import org.springframework.dao.TransientDataAccessException;
 
 import javax.servlet.http.HttpServletRequest;
 import javax.servlet.http.HttpServletResponse;
-import java.io.BufferedOutputStream;
+import java.io.ByteArrayInputStream;
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
-import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
-import java.nio.file.Path;
 import java.sql.Timestamp;
 import java.time.Instant;
 import java.time.LocalDateTime;
@@ -555,27 +553,140 @@ final class PackageService {
             return;
         }
         StorageProvider storage = access.storage.get(text(task, "provider"));
-        Path temp = Files.createTempFile("file-center-", ".zip");
+        AppendZipOutput output = new AppendZipOutput(storage, "zip", access.settings.packageChunkSize, () -> {
+            if (!Jobs.renew(db, TASK, taskId, lease, "RUNNING")) {
+                throw new ApiException(409, "任务已取消");
+            }
+        });
+        boolean published = false;
         try {
-            long sourceBytes;
-            try (OutputStream output = new BufferedOutputStream(Files.newOutputStream(temp))) {
-                sourceBytes = writeZip(taskId, output, lease);
+            long sourceBytes = writeZip(taskId, output, lease);
+            output.finish();
+            String key = output.key();
+            long size = output.size();
+            if (key == null || size <= 0 || storage.size(key) != size) {
+                throw new ApiException(503, "附件包写入长度异常，请稍后重试");
             }
             if (!Jobs.renew(db, TASK, taskId, lease, "RUNNING")) {
                 return;
-            }
-            long size = Files.size(temp);
-            String key;
-            try (InputStream stream = Files.newInputStream(temp)) {
-                key = storage.put(stream, size, "zip");
             }
             db.tx(() -> {
                 UploadService.discardOnRollback(db, storage, key);
                 finish(taskId, lease, key, size, sourceBytes);
                 return null;
             });
+            published = true;
         } finally {
-            Files.deleteIfExists(temp);
+            if (!published) {
+                output.abort();
+            }
+        }
+    }
+
+    private static final class AppendZipOutput extends OutputStream {
+        private final StorageProvider storage;
+        private final String extension;
+        private final Runnable beforeChunk;
+        private final byte[] buffer;
+        private int buffered;
+        private long written;
+        private String key;
+        private boolean finished;
+
+        private AppendZipOutput(StorageProvider storage, String extension, int chunkSize, Runnable beforeChunk) {
+            this.storage = storage;
+            this.extension = extension;
+            this.beforeChunk = beforeChunk;
+            buffer = new byte[chunkSize];
+        }
+
+        @Override
+        public void write(int value) throws IOException {
+            ensureOpen();
+            if (buffered == buffer.length) {
+                flushChunk();
+            }
+            buffer[buffered++] = (byte) value;
+        }
+
+        @Override
+        public void write(byte[] bytes, int offset, int length) throws IOException {
+            ensureOpen();
+            if (bytes == null) {
+                throw new NullPointerException();
+            }
+            if (offset < 0 || length < 0 || offset > bytes.length - length) {
+                throw new IndexOutOfBoundsException();
+            }
+            while (length > 0) {
+                if (buffered == buffer.length) {
+                    flushChunk();
+                }
+                int count = Math.min(length, buffer.length - buffered);
+                System.arraycopy(bytes, offset, buffer, buffered, count);
+                buffered += count;
+                offset += count;
+                length -= count;
+            }
+        }
+
+        @Override
+        public void flush() throws IOException {
+            ensureOpen();
+            flushChunk();
+        }
+
+        @Override
+        public void close() throws IOException {
+            finish();
+        }
+
+        private void ensureOpen() {
+            if (finished) {
+                throw new IllegalStateException("附件包输出流已关闭");
+            }
+        }
+
+        private void flushChunk() {
+            if (buffered == 0) {
+                return;
+            }
+            beforeChunk.run();
+            InputStream chunk = new ByteArrayInputStream(buffer, 0, buffered);
+            if (key == null) {
+                key = storage.begin(chunk, buffered, extension);
+            } else {
+                storage.write(key, written, chunk, buffered);
+            }
+            written += buffered;
+            buffered = 0;
+        }
+
+        private void finish() throws IOException {
+            if (finished) {
+                return;
+            }
+            flushChunk();
+            finished = true;
+        }
+
+        private String key() {
+            return key;
+        }
+
+        private long size() {
+            return written;
+        }
+
+        private void abort() {
+            if (key == null) {
+                return;
+            }
+            try {
+                storage.delete(key);
+            } catch (RuntimeException ignored) {
+                // Unreferenced storage objects are also reclaimed by the lifecycle cleanup.
+            }
         }
     }
 

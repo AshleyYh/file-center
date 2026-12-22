@@ -291,6 +291,48 @@ public class FileCenterTest implements FileIdentityProvider, FilePermissionProvi
         denied(409, () -> second.packages.ticket(big));
     }
 
+    @Test public void asyncZipStreamsChunksDirectlyToStorageWithoutPuttingTheWholeArchive() throws Exception {
+        legacyFile();
+        env.setProperty("file-center.download.package-chunk-size", "16B");
+        FileCenter center = node();
+        String task = (String) center.packages.create("audit", "case", "ASYNC").get("taskId");
+        int begins = storage.begins.get();
+        int writes = storage.writes.get();
+        int zipPuts = storage.zipPuts.get();
+
+        worker(center).run(false);
+
+        assertEquals("COMPLETED", center.packages.status(task).get("status"));
+        assertEquals(1, storage.begins.get() - begins);
+        assertTrue(storage.writes.get() > writes);
+        assertEquals(zipPuts, storage.zipPuts.get());
+        assertArchive(task, 1);
+    }
+
+    @Test public void directArchiveFailureDeletesPartialObjectAndRetries() throws Exception {
+        legacyFile();
+        env.setProperty("file-center.download.package-chunk-size", "16B");
+        FileCenter center = node();
+        Jobs worker = worker(center);
+        String task = (String) center.packages.create("audit", "case", "ASYNC").get("taskId");
+        storage.writeFailures = 1;
+
+        worker.run(false);
+
+        Map<String, Object> waiting = center.packages.status(task);
+        assertEquals("PENDING", waiting.get("status"));
+        assertEquals(1, waiting.get("attemptCount"));
+        assertEquals(singleton("old"), storage.bytes.keySet());
+
+        jdbc.update("UPDATE fc_download_task SET lease_until=? WHERE id=?", new Timestamp(0), task);
+        worker.run(false);
+
+        Map<String, Object> ready = center.packages.status(task);
+        assertEquals("COMPLETED", ready.get("status"));
+        assertEquals(2, ready.get("attemptCount"));
+        assertArchive(task, 1);
+    }
+
     private void legacyFile() {
         storage.bytes.put("old", VIDEO);
         manifest.add(new Attachment("problem", "old", "历史视频.mp4"));
@@ -750,31 +792,40 @@ public class FileCenterTest implements FileIdentityProvider, FilePermissionProvi
         assertEquals("FAILED", first.packages.status(exhausted).get("status"));
         assertEquals("EXPIRED", first.packages.status(expired).get("status"));
         assertEquals(0, first.packages.status(expired).get("attemptCount"));
-        assertEquals(1, storage.writes.get());
+        assertEquals(1, storage.begins.get());
+        assertEquals(0, storage.zipPuts.get());
     }
 
-    @Test public void cancellingAfterZipPutDiscardsTheUnpublishedCopy() {
+    @Test public void cancellingAfterZipWriteDiscardsTheUnpublishedCopy() {
         legacyFile();
         String task = (String) first.packages.create("audit", "case", "ASYNC").get("taskId");
-        storage.afterZipPut = () -> second.packages.cancel(task, false);
+        storage.beforeSizeKey = key -> {
+            if (!"old".equals(key)) second.packages.cancel(task, false);
+        };
         worker(first).run(false);
         worker(second).run(false);
         Map<String, Object> cancelled = first.packages.status(task);
         assertEquals("CANCELLED", cancelled.get("status"));
         assertEquals(1, cancelled.get("attemptCount"));
-        assertEquals(1, storage.writes.get());
+        assertEquals(1, storage.begins.get());
+        assertEquals(0, storage.zipPuts.get());
         assertEquals(singleton("old"), storage.bytes.keySet());
         assertEquals(Integer.valueOf(0), jdbc.queryForObject("SELECT COUNT(*) FROM fc_download_task " +
                 "WHERE storage_key IS NOT NULL OR lease_token IS NOT NULL OR lease_until IS NOT NULL", Integer.class));
+        storage.beforeSizeKey = null;
     }
 
     @Test public void staleWorkerCannotPublishAndExpiredArchiveIsReclaimedEvenWithAnIssuedTicket() throws Exception {
         legacyFile();
         String id = (String) first.packages.create("audit", "case", "ASYNC").get("taskId");
-        storage.afterZipPut = () -> jdbc.update("UPDATE fc_download_task SET lease_until=? WHERE id=?", new Timestamp(0), id);
+        storage.beforeSizeKey = key -> {
+            if (!"old".equals(key)) {
+                jdbc.update("UPDATE fc_download_task SET lease_until=? WHERE id=?", new Timestamp(0), id);
+            }
+        };
         worker(first).run(false);
         assertEquals(singleton("old"), storage.bytes.keySet());
-        storage.afterZipPut = null;
+        storage.beforeSizeKey = null;
         worker(second).run(false);
         assertEquals(2, first.packages.status(id).get("attemptCount"));
         assertEquals(2, storage.bytes.size());

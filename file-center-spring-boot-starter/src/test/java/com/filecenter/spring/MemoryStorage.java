@@ -14,20 +14,25 @@ import java.util.Collections;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 
 import static org.junit.Assert.assertEquals;
 
 final class MemoryStorage implements StorageProvider {
     final Map<String, byte[]> bytes = new ConcurrentHashMap<>();
     final AtomicInteger writes = new AtomicInteger();
+    final AtomicInteger begins = new AtomicInteger();
+    final AtomicInteger zipPuts = new AtomicInteger();
     final AtomicInteger sizeQueries = new AtomicInteger();
     long lastOffset;
     long lastLength;
     volatile int readFailures;
     volatile int sizeFailures;
     volatile int runtimeSizeFailures;
+    volatile int writeFailures;
     volatile Runnable beforeSize;
-    volatile Runnable afterZipPut;
+    volatile Consumer<String> beforeSizeKey;
+    volatile Runnable afterWrite;
     volatile Runnable afterPut;
     volatile boolean fixedKey;
     volatile boolean parallelUpload = true;
@@ -42,6 +47,8 @@ final class MemoryStorage implements StorageProvider {
         sizeQueries.incrementAndGet();
         Runnable hook = beforeSize;
         if (hook != null) hook.run();
+        Consumer<String> keyHook = beforeSizeKey;
+        if (keyHook != null) keyHook.accept(key);
         if (runtimeSizeFailures > 0) {
             runtimeSizeFailures--;
             throw new IllegalStateException("FastDFS connection failed while reading response");
@@ -61,24 +68,40 @@ final class MemoryStorage implements StorageProvider {
     @Override
     public String put(InputStream input, long size, String extension) {
         String key = fixedKey ? "fixed-key" : FileSupport.id();
+        if ("zip".equals(extension)) {
+            zipPuts.incrementAndGet();
+        }
         bytes.put(key, new byte[0]);
         write(key, 0, input, size);
         if (afterPut != null) {
             afterPut.run();
-        }
-        if ("zip".equals(extension) && afterZipPut != null) {
-            afterZipPut.run();
         }
         return key;
     }
 
     @Override
     public String begin(InputStream input, long size, String extension) {
-        return put(input, size, extension);
+        String key = fixedKey ? "fixed-key" : FileSupport.id();
+        try {
+            byte[] part = StreamUtils.copyToByteArray(input);
+            assertEquals(size, part.length);
+            bytes.put(key, part);
+            begins.incrementAndGet();
+            writes.incrementAndGet();
+            Runnable hook = afterWrite;
+            if (hook != null) hook.run();
+            return key;
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
     }
 
     @Override
     public void write(String key, long offset, InputStream input, long size) {
+        if (writeFailures > 0) {
+            writeFailures--;
+            throw new UncheckedIOException(new IOException("temporary write failure"));
+        }
         try {
             byte[] part = StreamUtils.copyToByteArray(input);
             assertEquals(size, part.length);
@@ -86,6 +109,8 @@ final class MemoryStorage implements StorageProvider {
             System.arraycopy(part, 0, data, (int) offset, part.length);
             writes.incrementAndGet();
             bytes.put(key, data);
+            Runnable hook = afterWrite;
+            if (hook != null) hook.run();
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }

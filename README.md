@@ -100,6 +100,7 @@ PostgreSQL/Vastbase 的每份升级脚本都是一条完整的 `DO '...'` 语句
 | `file-center.download.async-zip-enabled` | 启用单文件后台准备和异步打包，默认 `true`。关闭后自动模式直接下载，显式异步打包返回 HTTP 400 |
 | `file-center.download.async-zip-threshold` | 单文件大小或 ZIP 源文件合计大小达到该值时转入后台，默认 `500MB`（524288000 字节） |
 | `file-center.download.package-max-attempts` | 后台下载任务最大执行次数，含首次执行，默认 `3`，最小为 `1` |
+| `file-center.download.package-chunk-size` | 异步附件包写入存储的分块大小，默认 `16MB`；内存只保留一个块缓冲，不再生成完整临时 ZIP |
 | `file-center.download.package-expire` | 下载任务有效期，默认 `24h` |
 | `file-center.cleanup.enabled` | 过期任务、未引用文件、回收站和冗余副本清理 |
 | `file-center.cleanup.unbound-file-expire` | 未绑定文件保留时间，默认 `24h` |
@@ -160,7 +161,7 @@ spring.servlet.multipart.max-request-size=100MB
 
 任务为 `SEQUENTIAL`、存储不支持并行分片或服务未返回 `parallelUploadParts` 时使用顺序流程。Web SDK 对 `SEQUENTIAL` 任务始终一片一请求，即使旧配置仍返回 `batchUploadParts > 1`；支持批量顺序落盘的存储才使用 `/parts` 批量接口，FastDFS 适配器会在服务端拒绝多片请求。uni-app/Android SDK 使用单分片接口。已经存在 staged 分片的任务即使之后把并发数改成 `1`，也会继续以单路请求调用 staged 接口，避免与旧接口混用。升级时应先执行数据库脚本并更新全部后端节点，再发布新前端，避免前端从新节点读到并行配置后，请求被旧节点当作未知接口处理。后端兼容现有串行任务和旧客户端。
 
-合并分片及异步打包时，处理节点会在 `java.io.tmpdir` 创建完整的临时文件。部署时按每个节点同时处理的文件和 ZIP 大小预留磁盘空间。FastDFS 在清理前会同时保存独立分片与最终文件。存储适配器应为每次写入生成独立 Key。清理临时分片前会检查其他数据库引用。
+并行上传分片合并时，处理节点仍会在 `java.io.tmpdir` 创建完整临时文件，部署时应为同时处理的文件预留磁盘空间。异步附件包不再生成完整临时 ZIP，而是按 `package-chunk-size` 分块顺序写入存储的追加对象；每个执行中的打包任务只占用一个块缓冲，失败、取消或租约失效时会删除尚未发布的对象。FastDFS 在清理前会同时保存独立分片与最终文件。存储适配器应为每次写入生成独立 Key。清理临时分片前会检查其他数据库引用。
 
 ## 播放与下载
 
