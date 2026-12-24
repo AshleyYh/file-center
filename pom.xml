@@ -9,7 +9,7 @@
     </parent>
     <groupId>com.filecenter</groupId>
     <artifactId>file-center</artifactId>
-    <version>1.0.0</version>
+    <version>1.0.0-SNAPSHOT</version>
     <packaging>pom</packaging>
     <properties>
         <java.version>1.8</java.version>
@@ -20,7 +20,20 @@
         <module>file-center-core</module>
         <module>file-center-persistence</module>
         <module>file-center-storage-fastdfs</module>
+        <module>file-center-storage-s3</module>
         <module>file-center-spring-boot-starter</module>
         <module>file-center-admin</module>
     </modules>
+    <distributionManagement>
+        <repository>
+            <id>github</id>
+            <name>GitHub Packages</name>
+            <url>https://maven.pkg.github.com/AshleyYh/file-center</url>
+        </repository>
+        <snapshotRepository>
+            <id>github</id>
+            <name>GitHub Packages</name>
+            <url>https://maven.pkg.github.com/AshleyYh/file-center</url>
+        </snapshotRepository>
+    </distributionManagement>
 </project>

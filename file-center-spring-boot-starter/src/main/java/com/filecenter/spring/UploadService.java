@@ -241,6 +241,13 @@ final class UploadService {
         if (checksum != null && !checksum.isEmpty() && !checksum.equalsIgnoreCase(hash)) {
             throw new ApiException(422, "分片校验失败");
         }
+        // Providers without native append cannot extend one object across requests. Route their
+        // multi-part tasks through staged objects even when a client still calls the sequential API.
+        StorageProvider provider = access.storage.get(text(current, "provider"));
+        if (!provider.supportsSequentialAppend()
+                && number(current, "size_bytes") > number(current, "chunk_size")) {
+            return stagedPart(taskId, part, file, checksum);
+        }
         // Lock only one task while committing one bounded write. All nodes see the same offset.
         return db.tx(() -> {
             Map<String, Object> task = db.row(TASK, taskId, true);
@@ -419,7 +426,8 @@ final class UploadService {
         if (files.size() > config.partsPerRequest) {
             throw new ApiException(400, "单次提交的分片数量超过限制");
         }
-        if (files.size() > 1 && !access.storage.get(text(task, "provider")).supportsBatchedAppend()) {
+        StorageProvider provider = access.storage.get(text(task, "provider"));
+        if (files.size() > 1 && !provider.supportsBatchedAppend() && provider.supportsSequentialAppend()) {
             throw new ApiException(400, "该文件存储仅支持单分片顺序上传");
         }
         long total = number(task, "size_bytes");

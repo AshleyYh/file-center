@@ -3,6 +3,7 @@ package com.filecenter.spring;
 import com.filecenter.core.ApiException;
 import com.filecenter.core.FileSupport;
 import com.filecenter.core.StorageProvider;
+import com.filecenter.core.StorageWriter;
 import org.springframework.util.StreamUtils;
 
 import java.io.IOException;
@@ -22,6 +23,7 @@ final class MemoryStorage implements StorageProvider {
     final Map<String, byte[]> bytes = new ConcurrentHashMap<>();
     final AtomicInteger writes = new AtomicInteger();
     final AtomicInteger begins = new AtomicInteger();
+    final AtomicInteger writers = new AtomicInteger();
     final AtomicInteger zipPuts = new AtomicInteger();
     final AtomicInteger sizeQueries = new AtomicInteger();
     long lastOffset;
@@ -37,11 +39,17 @@ final class MemoryStorage implements StorageProvider {
     volatile boolean fixedKey;
     volatile boolean parallelUpload = true;
     volatile boolean batchedAppend = true;
+    volatile boolean sequentialAppend = true;
 
     @Override public String id() { return "memory"; }
     @Override public String type() { return "test"; }
     @Override public boolean supportsParallelUpload() { return parallelUpload; }
     @Override public boolean supportsBatchedAppend() { return batchedAppend; }
+    @Override public boolean supportsSequentialAppend() { return sequentialAppend; }
+    @Override public StorageWriter openWriter(String extension) {
+        writers.incrementAndGet();
+        return StorageProvider.super.openWriter(extension);
+    }
     @Override public Map<String, Object> status() { return Collections.singletonMap("available", true); }
     @Override public long size(String key) {
         sizeQueries.incrementAndGet();

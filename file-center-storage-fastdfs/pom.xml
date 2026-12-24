@@ -4,7 +4,7 @@
     <parent>
         <groupId>com.filecenter</groupId>
         <artifactId>file-center</artifactId>
-        <version>1.0.0</version>
+        <version>1.0.0-SNAPSHOT</version>
     </parent>
     <artifactId>file-center-storage-fastdfs</artifactId>
     <dependencies>

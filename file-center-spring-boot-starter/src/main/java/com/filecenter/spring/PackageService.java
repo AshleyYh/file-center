@@ -4,13 +4,13 @@ import com.filecenter.core.ApiException;
 import com.filecenter.core.Attachment;
 import com.filecenter.core.FilePermissionProvider.Action;
 import com.filecenter.core.StorageProvider;
+import com.filecenter.core.StorageWriter;
 import com.filecenter.core.StoredFile;
 import com.filecenter.persistence.FileStore;
 import org.springframework.dao.TransientDataAccessException;
 
 import javax.servlet.http.HttpServletRequest;
 import javax.servlet.http.HttpServletResponse;
-import java.io.ByteArrayInputStream;
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.InputStream;
@@ -584,8 +584,7 @@ final class PackageService {
     }
 
     private static final class AppendZipOutput extends OutputStream {
-        private final StorageProvider storage;
-        private final String extension;
+        private final StorageWriter writer;
         private final Runnable beforeChunk;
         private final byte[] buffer;
         private int buffered;
@@ -594,8 +593,7 @@ final class PackageService {
         private boolean finished;
 
         private AppendZipOutput(StorageProvider storage, String extension, int chunkSize, Runnable beforeChunk) {
-            this.storage = storage;
-            this.extension = extension;
+            this.writer = storage.openWriter(extension);
             this.beforeChunk = beforeChunk;
             buffer = new byte[chunkSize];
         }
@@ -647,17 +645,12 @@ final class PackageService {
             }
         }
 
-        private void flushChunk() {
+        private void flushChunk() throws IOException {
             if (buffered == 0) {
                 return;
             }
             beforeChunk.run();
-            InputStream chunk = new ByteArrayInputStream(buffer, 0, buffered);
-            if (key == null) {
-                key = storage.begin(chunk, buffered, extension);
-            } else {
-                storage.write(key, written, chunk, buffered);
-            }
+            writer.write(buffer, 0, buffered);
             written += buffered;
             buffered = 0;
         }
@@ -667,6 +660,7 @@ final class PackageService {
                 return;
             }
             flushChunk();
+            key = writer.finish();
             finished = true;
         }
 
@@ -679,11 +673,9 @@ final class PackageService {
         }
 
         private void abort() {
-            if (key == null) {
-                return;
-            }
+            finished = true;
             try {
-                storage.delete(key);
+                writer.abort();
             } catch (RuntimeException ignored) {
                 // Unreferenced storage objects are also reclaimed by the lifecycle cleanup.
             }

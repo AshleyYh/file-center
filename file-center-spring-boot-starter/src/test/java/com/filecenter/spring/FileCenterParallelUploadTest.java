@@ -183,6 +183,49 @@ public class FileCenterParallelUploadTest implements FileIdentityProvider, FileP
         assertArrayEquals(CONTENT, download(reference));
     }
 
+    @Test public void multiPartSequentialRequestsUseStagedObjectsWhenProviderCannotAppend() throws Exception {
+        storage.sequentialAppend = false;
+        storage.batchedAppend = false;
+        String uploadId = init();
+        assertEquals("AUTO", center.uploads.status(uploadId).get("uploadMode"));
+
+        Map<String, Object> first = center.uploads.part(uploadId, 1, part(1), null);
+        assertEquals("STAGED", first.get("uploadMode"));
+        assertEquals(4L, first.get("confirmedOffset"));
+        Map<String, Object> second = center.uploads.part(uploadId, 2, part(2), null);
+        assertEquals(8L, second.get("confirmedOffset"));
+        Map<String, Object> last = center.uploads.part(uploadId, 3, part(3), null);
+        assertEquals(10L, last.get("confirmedOffset"));
+        assertEquals(3, storage.bytes.size());
+
+        assertEquals("VERIFYING", center.uploads.complete(uploadId).get("status"));
+        worker.run(true);
+
+        Map<String, Object> completed = center.uploads.status(uploadId);
+        assertEquals("COMPLETED", completed.get("status"));
+        assertEquals("STAGED", completed.get("uploadMode"));
+        String reference = (String) ((Map<?, ?>) completed.get("file")).get("attAddr");
+        assertArrayEquals(CONTENT, download(reference));
+    }
+
+    @Test public void singlePartSequentialRequestStillStoresCompleteObjectWithoutAppend() throws Exception {
+        storage.sequentialAppend = false;
+        UploadRequest input = request();
+        input.fileName = "small.txt";
+        input.size = 3;
+        input.sha256 = hex(digest().digest("abc".getBytes(StandardCharsets.UTF_8)));
+        String uploadId = (String) center.uploads.init(input).get("uploadId");
+        MockMultipartFile file = new MockMultipartFile("file", "small.txt", "text/plain",
+                "abc".getBytes(StandardCharsets.UTF_8));
+        Map<String, Object> result = center.uploads.part(uploadId, 1, file, null);
+        assertEquals(3L, result.get("confirmedOffset"));
+        center.uploads.complete(uploadId);
+        worker.run(true);
+        assertEquals("COMPLETED", center.uploads.status(uploadId).get("status"));
+        assertArrayEquals("abc".getBytes(StandardCharsets.UTF_8),
+                download((String) ((Map<?, ?>) center.uploads.status(uploadId).get("file")).get("attAddr")));
+    }
+
     @Test public void existingStagedUploadCanFinishAfterProviderDisablesParallelUpload() throws Exception {
         String uploadId = init();
         Map<String, Object> first = center.uploads.stagedPart(uploadId, 1, part(1), null);

@@ -1,6 +1,6 @@
 # 文件中心
 
-独立的 Spring Boot Starter，用于文件并发分片上传、断点续传、同用户秒传、内容去重、带鉴权的下载、视频拖动播放和多文件打包下载。当前实现 FastDFS，存储适配通过 SPI 扩展。
+独立的 Spring Boot Starter，用于文件并发分片上传、断点续传、同用户秒传、内容去重、带鉴权的下载、视频拖动播放和多文件打包下载。内置 FastDFS 和 S3 协议（MinIO、RustFS 等）适配器，存储适配通过 SPI 扩展。
 
 ## 模块
 
@@ -9,12 +9,13 @@
 | `file-center-core` | 身份、业务权限、附件清单和存储适配 SPI |
 | `file-center-persistence` | 任务、文件引用、下载包和操作日志的 JDBC 实现 |
 | `file-center-storage-fastdfs` | FastDFS 读写、偏移覆盖和短读保护 |
+| `file-center-storage-s3` | S3 协议存储（MinIO、RustFS 等），并行暂存与原生 multipart 打包写入 |
 | `file-center-spring-boot-starter` | 自动配置、HTTP 接口、上传校验、下载及后台任务 |
 | `file-center-admin` | 可选的管理接口，由宿主权限系统保护 |
 | `file-center-sdk-web` | 浏览器端上传、票据、下载和断点控制 |
 | `file-center-sdk-uniapp` | uni-app 上传和下载控制，`audit-android/common/file-center` 为同源码副本 |
 
-依赖 Java 8、Spring Boot 2.3.x。Starter 可被其他项目直接依赖；模块没有启动类，但宿主只需要提供数据库、Redis、FastDFS 和两个业务 SPI 即可独立承载文件能力，不依赖稽核业务代码。
+依赖 Java 8、Spring Boot 2.3.x。Starter 可被其他项目直接依赖；模块没有启动类，但宿主只需要提供数据库、Redis、FastDFS 或其他存储和两个业务 SPI 即可独立承载文件能力，不依赖稽核业务代码。
 
 ## 业务接入
 
@@ -76,8 +77,15 @@ PostgreSQL/Vastbase 的每份升级脚本都是一条完整的 `DO '...'` 语句
 | `file-center.data-source-bean` | 与 `file-center-spring-boot-starter` 共用事务的数据源 Bean；当前稽核项目为 `dynamicDataSource` |
 | `file-center.api-prefix` | 接口前缀，默认 `/web/file-center` |
 | `file-center.storage.default` | 默认存储适配 ID |
-| `file-center.storage.providers.<id>.type` | 适配类型，当前为 `fastdfs` |
+| `file-center.storage.providers.<id>.type` | 适配类型：`fastdfs` 或 `s3` |
 | `file-center.storage.providers.<id>.group` | FastDFS 组，例如 `${fsstore.bucket}` |
+| `file-center.storage.providers.<id>.endpoint` | S3 服务地址，例如 `http://127.0.0.1:9000` |
+| `file-center.storage.providers.<id>.bucket` | S3 桶，需提前创建 |
+| `file-center.storage.providers.<id>.access-key` / `secret-key` | S3 访问凭据 |
+| `file-center.storage.providers.<id>.region` | S3 区域，默认 `us-east-1` |
+| `file-center.storage.providers.<id>.path-style` | S3 是否使用 path-style 访问，默认 `true`，MinIO/RustFS 保持开启 |
+| `file-center.storage.providers.<id>.prefix` | S3 对象 Key 前缀，可选 |
+| `file-center.storage.providers.<id>.part-size` | S3 后台打包 multipart 分片大小，默认 `16MB`，范围 `5MB..2GB` |
 | `file-center.auth.enabled` | 是否要求宿主身份，默认 `true` |
 | `file-center.auth.permission-enabled` | 是否执行业务权限回调，默认 `true` |
 | `file-center.auth.signed-url-enabled` | 是否签发短期内容访问票据，默认 `true`；播放器使用该能力 |
@@ -121,7 +129,25 @@ spring.servlet.multipart.max-request-size=100MB
 
 **秒传与隐私。** 只有同一用户仍有权访问、且大小/摘要/扩展名和存储对象校验一致的文件才会在初始化阶段复用。其他用户上传相同内容时必须实际发送分片，完成校验后才在物理层去重。给普通用户的接口和页面只返回“文件上传成功”，不在任务进度、页面提示或普通用户接口中返回秒传命中标识。管理页可以查看 `instant_hit`，但需要管理员权限。
 
-**新增存储。** 实现 `StorageFactory` 与 `StorageProvider` 即可接入 MinIO 等其他存储。`StorageProvider` 需要提供原子/可恢复的写入、按偏移读取、长度查询、删除和状态查询；适配器自行处理 SDK 的重试、连接失效和短读。支持并行暂存或单请求多片的适配器分别保持 `supportsParallelUpload=true`、`supportsBatchedAppend=true`；FastDFS 将两者声明为 `false`，新任务逐片顺序写入。托管在 Spring 容器中的 `StorageFactory` 会被自动发现，随后配置新的 provider ID 即可。
+**S3 协议存储（MinIO / RustFS）。** 引入 `file-center-storage-s3` 依赖并配置 `type=s3` 即可使用：
+
+```properties
+file-center.storage.default=minio-main
+file-center.storage.providers.minio-main.type=s3
+file-center.storage.providers.minio-main.endpoint=http://127.0.0.1:9000
+file-center.storage.providers.minio-main.bucket=file-center
+file-center.storage.providers.minio-main.region=us-east-1
+file-center.storage.providers.minio-main.access-key=minioadmin
+file-center.storage.providers.minio-main.secret-key=minioadmin
+# 可选
+# file-center.storage.providers.minio-main.prefix=uploads
+# file-center.storage.providers.minio-main.path-style=true
+# file-center.storage.providers.minio-main.part-size=16MB
+```
+
+S3 不支持往同一个对象追加写入，适配器声明 `supportsParallelUpload=true`、`supportsBatchedAppend=false`、`supportsSequentialAppend=false`：新 SDK 使用 `/staged-parts/{number}` 并行暂存；旧客户端或 `max-concurrent-parts=1` 调用多片顺序接口时，服务端自动改为暂存分片，单片小文件直接用一次 PutObject 写入。后台异步 ZIP 通过原生 multipart 上传分块写入，按 `part-size` 缓冲，失败、取消或租约失效时调用 AbortMultipartUpload 并删除未发布对象；进程异常退出遗留的未完成分片建议在桶上配置 `AbortIncompleteMultipartUpload` 生命周期规则回收。桶需要预先创建并允许应用访问。
+
+**新增存储。** 实现 `StorageFactory` 与 `StorageProvider` 即可接入其他存储。`StorageProvider` 需要提供原子/可恢复的写入、按偏移读取、长度查询、删除和状态查询；适配器自行处理 SDK 的重试、连接失效和短读。支持并行暂存或单请求多片的适配器分别保持 `supportsParallelUpload=true`、`supportsBatchedAppend=true`；FastDFS 将两者声明为 `false`，新任务逐片顺序写入。无法追加写入的对象存储可覆盖 `supportsSequentialAppend=false`，并用 `openWriter` 提供原生 multipart 写入器供后台打包使用；默认 `openWriter` 会退化为 `begin` + `write`。托管在 Spring 容器中的 `StorageFactory` 会被自动发现，随后配置新的 provider ID 即可。
 
 **FastDFS 连接复用。** 适配器默认把 `fdfs.pool.test-on-borrow` 设为 `true`，在借出连接时先检查连接是否仍被存储节点接受，避免上传过程中连续借到已失效的空闲连接。需要覆盖该默认值时显式设置 `fdfs.pool.test-on-borrow=false`；生产建议保持开启。
 
@@ -181,11 +207,67 @@ spring.servlet.multipart.max-request-size=100MB
 ## 构建与验证
 
 ```powershell
-# 安装 Starter 到本机仓库，供其他 Maven 项目引用
+# 安装 Starter 到本机仓库，供本机其他 Maven 项目引用
 mvn -f file-center/pom.xml install
+
+# 发布全部模块到 GitHub Packages（需 ~/.m2/settings.xml 配置 github 仓库凭据）
+mvn -f file-center/pom.xml deploy
 
 # 稽核后端（按部署环境选择 profile）
 mvn -f audit-server/pom.xml -pl audit-manage-web-generic -am package -DskipTests
+```
+
+### 发布与引用（GitHub Packages）
+
+当前版本为 `1.0.0-SNAPSHOT`。推送 `master` 分支时 GitHub Actions 自动发布快照版到 `https://maven.pkg.github.com/AshleyYh/file-center`；推送 `v` 开头的标签（如 `v1.0.0`）时，流水线先用标签号替换全部模块版本号再发布正式版。本地手工发布需要 `~/.m2/settings.xml` 配置：
+
+```xml
+<settings>
+  <servers>
+    <server>
+      <id>github</id>
+      <username>GitHub 用户名</username>
+      <password>带 read:packages、write:packages 权限的 PAT</password>
+    </server>
+  </servers>
+</settings>
+```
+
+其他项目引用时在宿主 pom 或 `settings.xml` 中声明仓库，并配置同一个 `github` 服务器凭据（PAT 至少带 `read:packages`）：
+
+```xml
+<repositories>
+  <repository>
+    <id>github</id>
+    <url>https://maven.pkg.github.com/AshleyYh/file-center</url>
+  </repository>
+</repositories>
+
+<dependencies>
+  <dependency>
+    <groupId>com.filecenter</groupId>
+    <artifactId>file-center-spring-boot-starter</artifactId>
+    <version>1.0.0-SNAPSHOT</version>
+  </dependency>
+  <!-- 需要 FastDFS 存储时再加 -->
+  <dependency>
+    <groupId>com.filecenter</groupId>
+    <artifactId>file-center-storage-fastdfs</artifactId>
+    <version>1.0.0-SNAPSHOT</version>
+  </dependency>
+  <!-- 需要 S3 协议存储（MinIO/RustFS）时再加 -->
+  <dependency>
+    <groupId>com.filecenter</groupId>
+    <artifactId>file-center-storage-s3</artifactId>
+    <version>1.0.0-SNAPSHOT</version>
+  </dependency>
+  <!-- 需要管理接口时再加 -->
+  <dependency>
+    <groupId>com.filecenter</groupId>
+    <artifactId>file-center-admin</artifactId>
+    <version>1.0.0-SNAPSHOT</version>
+  </dependency>
+</dependencies>
 ```
 
 PC 前端通过 `audit-ui/config/alias.config.js` 中 `@file-center/sdk-web` 指向同仓库相邻 SDK；发布到其他项目时使用 `file-center-sdk-web` 或 `file-center-sdk-uniapp` 包即可。Android 客户端保留 `audit-android/common/file-center` 副本，更新 SDK 后需从 `file-center-sdk-uniapp/src` 同步。

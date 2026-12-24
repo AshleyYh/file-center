@@ -298,11 +298,13 @@ public class FileCenterTest implements FileIdentityProvider, FilePermissionProvi
         String task = (String) center.packages.create("audit", "case", "ASYNC").get("taskId");
         int begins = storage.begins.get();
         int writes = storage.writes.get();
+        int writers = storage.writers.get();
         int zipPuts = storage.zipPuts.get();
 
         worker(center).run(false);
 
         assertEquals("COMPLETED", center.packages.status(task).get("status"));
+        assertEquals(1, storage.writers.get() - writers);
         assertEquals(1, storage.begins.get() - begins);
         assertTrue(storage.writes.get() > writes);
         assertEquals(zipPuts, storage.zipPuts.get());
